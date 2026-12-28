@@ -30,12 +30,15 @@ async function until(check) {
   assert.ok(check(), 'Expected UI state was not reached');
 }
 
+// The runner keeps every hook until the last test, so this one lets go of the window, whose compiled code would otherwise add up.
+function closeAfter(t, held) { t.after(() => { held.dom.window.close(); held.dom = null; }); }
+
 async function ui(t, options = {}) {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
     runScripts: 'dangerously', pretendToBeVisual: true, url: 'https://trek.test/plugin-frame/fieldnotes/',
     ...(options.referrer ? { referrer: options.referrer } : {}),
   });
-  t.after(() => dom.window.close());
+  closeAfter(t, { dom });
   const { window } = dom;
   // CodeMirror measures layout; jsdom has none, so report empty geometry.
   const rect = () => ({ x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 });
@@ -988,8 +991,8 @@ test('comments open in a side panel, for the whole note or a selected passage', 
   assert.equal(avatar.textContent, 'T'); assert.equal(avatar.style.getPropertyValue('--peer'), '#ec4899');
 });
 
-async function openEditor(app) {
-  await app.open();
+async function openEditor(app) { await app.open(); return enterEditor(app); }
+async function enterEditor(app) {
   await until(() => app.doc.querySelector('[aria-label="Edit"]'));
   app.click('Edit'); await until(() => app.doc.querySelector('#content-editor .cm-content'));
   const content = app.doc.querySelector('#content-editor .cm-content');
@@ -1127,16 +1130,114 @@ test('a rejected collaboration update stops the session and offers to rejoin', a
   assert.ok([...app.doc.querySelectorAll('button')].some((button) => button.textContent === 'Rejoin'));
 });
 
-test('live editor renders tables as blocks and never loads unresolved image sources', async (t) => {
-  const app = await ui(t, { note: { content: 'Fares\n\n| Line | Yen |\n|---|---|\n| JR | 170 |\n\n![map](https://evil.test/map.png)' } });
-  const { content, caret } = await openEditor(app);
-  assert.equal(content.querySelector('.fn-md-table td')?.textContent, 'JR');
-  assert.equal(app.doc.querySelectorAll('#content-editor img[src^="https://"]').length, 0);
-  assert.equal(content.querySelector('.fn-md-image-pending')?.textContent, 'map');
-  caret('| JR', 2);
-  await until(() => !content.querySelector('.fn-md-table') && content.textContent.includes('| JR | 170 |'));
-});
+const KYOTO = '22222222-2222-4222-8222-222222222222';
 
+// Blocks as written, what the page and the editor both draw of each - the rows of its table and the text of its last cell, or nothing -
+// and the text it stands under. The editor leaves an unclosed table as source, though the page gives it the rest of the note.
+const ROWS = '<table>\n<tr><td>JR</td></tr>\n\n<tr><td>170</td></tr>\n</table>';
+const indented = (indent, text) => text.replace(/^(?=.)/gm, indent);
+const BLOCKS = {
+  Markdown: ['| Line | Yen |\n|---|---|\n| JR | 170 |', [2, '170']],
+  quoted: ['> | Line | Yen |\n> |---|---|\n> | JR | 170 |', [2, '170']],
+  linked: [`| [[${KYOTO}|a]] | Yen |\n|---|---|\n| JR | 170 |`, [2, '170']],
+  HTML: ['<table>\n<tr><td>JR</td><td>170</td></tr>\n</table>', [1, '170']],
+  'blank-lined HTML': [ROWS, [2, '170']],
+  'nested HTML': ['<table><tr><td><table><tr><td>JR</td></tr></table>\n\n</td><td>170</td></tr></table>', [2, '170']],
+  'code-holding HTML': ['<table><tr><td>\n\n`</table>`\n\n</td><td>170</td></tr></table>', [1, '170']],
+  'tag-quoting HTML': [ROWS.replace('>', ' title="</table>">'), [2, '170']],
+  'wrapped HTML': [`<div>\n${ROWS}\n</div>`, [2, '170']],
+  'quoted HTML': [ROWS.replace(/^/gm, '> '), [2, '170']],
+  'moving HTML': [ROWS.replace('\n', '\n<div>\n\n</div>\n'), [2, '170']],
+  'unclosed HTML': ['<table>\n<tr><td>170</td></tr>', null],
+  'reopened HTML': ['<table>\n\n<table>\n\n<p>\n\n<tr><td>170</td></tr>', null],
+  'textarea HTML': [`<textarea>\n\n${ROWS}\n\n</textarea>`, null],
+  'video HTML': [`<video>\n\n${ROWS}\n\n</video>`, null],
+  'list-escaping HTML': ['- <table>\n\n<tr><td>170</td></tr></table>', null],
+  'to-do HTML': [`- [ ] ${indented('  ', ROWS).trim()}`, null],
+  'run-on quoted Markdown': ['- Fares\n> <td>\n| Yen |\n|---|\n| 170 |\n\nMore', null],
+  'HTML div': ['<div align="center">\n![[Kyoto]]\n170\n</div>', null],
+  'listed Markdown': [indented('  ', '| Line | Yen |\n|---|---|\n| JR | 170 |'), [2, '170'], '- Fares\n\n'],
+  'deeply listed Markdown': [indented('    ', '| Yen |\n|---|\n| 170 |'), [2, '170'], '- Fares\n  - Trains\n\n'],
+  'listed HTML': [indented('  ', ROWS), [2, '170'], '- Fares\n\n'],
+  'tab-listed HTML': [indented('\t', ROWS), [2, '170'], '- Fares\n\n'],
+  'listed HTML in a quote': [indented('    ', ROWS).replace(/^/gm, '> '), [2, '170'], '> - Fares\n>   - Trains\n>\n'],
+};
+const tablesOf = (root) => [...root.querySelectorAll('table')].filter((table) => !table.parentElement.closest('table'));
+for (const [kind, [source, drawn, above = 'Fares\n\n']] of Object.entries(BLOCKS)) {
+  test(`the editor draws the tables the page reads: ${kind}`, async (t) => {
+    const app = await ui(t, { note: { content: `${above}${source}\n\nEnd` }, invoke: (sub) => sub.startsWith('/reference')
+      ? { reference: KYOTO, id: KYOTO, title: 'Kyoto' } : undefined });
+    await app.open(); await until(() => app.doc.querySelector('.fn-markdown')?.textContent.includes('End'));
+    if (drawn) await until(() => app.doc.querySelector('.fn-markdown td'));
+    const read = tablesOf(app.doc.querySelector('.fn-markdown')).map((table) => table.outerHTML);
+    const { content, caret } = await enterEditor(app);
+    if (drawn) await until(() => content.querySelector('.fn-md-table'));
+    const shown = tablesOf(content);
+    assert.deepEqual(shown.map((table) => table.outerHTML), drawn ? read : []);
+    assert.deepEqual(shown.map((table) => [table.querySelectorAll('tr').length, [...table.querySelectorAll('td')].at(-1).textContent]),
+      drawn ? [drawn] : []);
+    // Set in as far as its source, from the side its own list item reads from.
+    const [, quote, indent] = /^((?:> )*)(\s*)/.exec(source); const table = content.querySelector('.fn-md-table');
+    assert.equal(Boolean(table), Boolean(drawn));
+    assert.equal(table?.querySelector('.fn-md-table-lead')?.textContent ?? '', drawn ? indent : '');
+    assert.equal(table?.matches('.fn-md-quote') ?? false, Boolean(drawn && quote));
+    assert.equal(table?.dir ?? '', drawn && (quote || indent) ? 'auto' : '');
+    assert.equal(table?.querySelector('[hidden]')?.textContent ?? '', /.*- (.)/s.exec(above)?.[1] ?? '');
+    caret(source.trim(), 3); await until(() => !content.querySelector('.fn-md-table'));
+  });
+}
+for (const [kind, [source, drawn, above]] of Object.entries(BLOCKS)) {
+  // Only what is written as one stretch.
+  if (above || (!drawn && source.includes('\n\n'))) continue;
+  test(`an edited block stays source through its next line: ${kind}`, async (t) => {
+    const app = await ui(t, { note: { content: `Fares\n\n${source}\n\nEnd` } });
+    const { content, view, caret } = await openEditor(app);
+    const shown = () => content.querySelector('.fn-md-table');
+    // The lines shown as one stretch of source.
+    const html = kind.includes('HTML'); const written = source.split('\n').length;
+    const boxed = () => {
+      const lines = [...content.children].map((line) => line.matches(html ? '.fn-md-html' : '.fn-md-table-source'));
+      return lines.slice(lines.indexOf(true), lines.lastIndexOf(true) + 1).every(Boolean) ? lines.filter(Boolean).length : 'broken up';
+    };
+    const press = (key, init) => content.dispatchEvent(new app.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true,
+      ...init }));
+    const type = (insert, userEvent) => view.dispatch({ ...view.state.replaceSelection(insert), userEvent });
+    assert.equal(Boolean(shown()), Boolean(drawn), 'before the caret enters');
+    assert.equal(boxed(), drawn ? 0 : written, 'before the caret enters');
+    caret(source, source.length); await until(() => !shown()); assert.equal(boxed(), written, 'in the last row');
+    assert.equal(content.querySelectorAll('.fn-md-codeblock-first').length, Number(html));
+    assert.equal(content.querySelectorAll('.fn-md-html-tag').length > 0, html);
+    for (const [step, act, added] of [['on the line under it', () => press('Enter'), 1],
+      ['composing there', () => type('你', 'input.type.compose'), 1], ['typing on', () => type('|', 'input.type'), 1],
+      ['under the new row', () => press('Enter'), 2]]) {
+      act(); assert.equal(Boolean(shown()), false, step); assert.equal(boxed(), written + added, step);
+    }
+    press('Enter'); assert.equal(Boolean(shown()), Boolean(drawn), 'past the blank line');
+    press('z', { ctrlKey: true }); assert.equal(view.state.doc.toString(), `Fares\n\n${source}\n\nEnd`);
+    assert.equal(Boolean(shown()), false, 'undone, back in the last row');
+    press('y', { ctrlKey: true }); assert.match(view.state.doc.toString(), /你\|/);
+    caret('Fares'); assert.equal(Boolean(shown()), Boolean(drawn), 'after leaving');
+    caret(source, 3); assert.equal(Boolean(shown()), false, 'back inside');
+  });
+}
+
+test('live editor puts nothing active on the page', async (t) => {
+  const app = await ui(t, { note: { content: '![map](https://evil.test/map.png)\n\n<table><tr><td>JR<img src="https://evil.test/pixel" '
+    + 'onerror="window.pwned=1"><script>window.pwned=1</script></td></tr></table>\n\n<svg onload="window.pwned=1">' } });
+  await app.open(); const entered = [];
+  new app.window.MutationObserver((changes) => changes.forEach(({ addedNodes }) => addedNodes.forEach((node) => {
+    const walker = app.doc.createTreeWalker(node, app.window.NodeFilter.SHOW_ALL);
+    do if (walker.currentNode.nodeType === 8 || walker.currentNode.matches?.('script, svg[onload], [onerror], img[src^="https://"]')) {
+      entered.push(walker.currentNode.nodeName);
+    } while (walker.nextNode());
+  }))).observe(app.doc.body, { childList: true, subtree: true });
+  const { content, view } = await enterEditor(app);
+  assert.equal(content.querySelector('.fn-md-image-pending')?.textContent, 'map');
+  assert.equal(content.querySelector('.fn-md-table td').textContent, 'JR');
+  view.dispatch({ changes: { from: view.state.doc.length, insert: '\n\n<table><tr><td>170</td></tr></table>' } });
+  await until(() => content.querySelectorAll('.fn-md-table').length === 2);
+  assert.deepEqual(entered, []); assert.equal(app.window.pwned, undefined);
+});
 
 test('Markdown strips active content and keeps image requests behind resolved resources', async (t) => {
   const content = '# Heading\n\n**Safe**\n\n<script>window.pwned=1</script><iframe src="https://evil.test"></iframe>\n\n' +
@@ -1154,6 +1255,18 @@ test('Markdown strips active content and keeps image requests behind resolved re
   assert.equal(app.calls.find((call) => call.external).external, 'https://example.com/');
 });
 
+test('a table cell keeps only its spans and alignment', async (t) => {
+  const app = await ui(t, { note: { content: 'Fares\n\n<table><tr><td colspan="2" rowspan="3" align="center" style="color:red" '
+    + 'onclick="window.pwned=1">JR</td></tr></table>\n\n| Yen |\n|--:|\n| 170 |' } });
+  await app.open(); await until(() => app.doc.querySelector('.fn-markdown td'));
+  const cells = (root) => [...app.doc.querySelectorAll(`${root} td`)]
+    .map((cell) => [...cell.attributes].map(({ name, value }) => `${name}=${value}`).sort());
+  const kept = [['align=center', 'colspan=2', 'rowspan=3'], ['align=right']];
+  assert.deepEqual(cells('.fn-markdown'), kept);
+  app.click('Edit'); await until(() => app.doc.querySelector('.fn-md-table'));
+  assert.deepEqual(cells('.fn-md-table'), kept);
+});
+
 test('client resolves wikilinks and opens the referenced note without exposing its source URL', async (t) => {
   const app = await ui(t, {
     note: { content: 'Read [[Japan tips]] next.' },
@@ -1165,8 +1278,6 @@ test('client resolves wikilinks and opens the referenced note without exposing i
   app.doc.querySelector('.fn-markdown a').click();
   assert.ok(app.calls.some((call) => call.sub.startsWith('/note?')));
 });
-
-const KYOTO = '22222222-2222-4222-8222-222222222222';
 
 test('an id link shows the note’s current title, and neither title nor id when the reader cannot open it', async (t) => {
   const gone = '33333333-3333-4333-8333-333333333333';
@@ -1325,7 +1436,7 @@ test('an image picked in the editor uploads in parts, lands at the caret and ren
   const gif = Buffer.from('R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=', 'base64');
   Object.defineProperty(picker, 'files', { value: [new app.window.File([gif], 'exit A3.gif', { type: 'image/gif' })] });
   picker.dispatchEvent(new app.window.Event('change', { bubbles: true }));
-  await until(() => content.querySelector('img.fn-md-image[src^="data:image/gif"]'));
+  await until(() => content.querySelector('.fn-md-picture > img.fn-md-image[src^="data:image/gif"]'));
   const upload = app.calls.find((call) => call.sub === '/upload');
   assert.deepEqual({ part: upload.body.part, parts: upload.body.parts, data: upload.body.data },
     { part: 0, parts: 1, data: gif.toString('base64') });
@@ -1346,6 +1457,24 @@ test('a PDF reads in its own frame, and pdf.js loads only once a note shows one'
   assert.equal(app.doc.querySelectorAll('script[src="pdf.js"]').length, 1);
 });
 
+test('a picture swallows the one break right after it', async (t) => {
+  const picture = 'fieldnotes://asset/dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+  const pdf = 'fieldnotes://asset/eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+  const left = { [`![a](${picture})<br>text`]: 0, [`![a](${picture}) <br>text`]: 0, [`![a](${picture})  \ntext`]: 0,
+    [`[![a](${picture})](https://e.test)<br>text`]: 0, [`![a](${pdf})<br>text`]: 0, [`![a](${picture})<br><br>text`]: 1,
+    [`| ![a](${picture})<br>text |\n|---|`]: 0, [`![a](${picture})\n\n<br>\n\ntext`]: 1, [`![a](${picture})text<br>text`]: 1,
+    'text<br>text': 1 };
+  // Each in a callout of its own, which the page and the editor both draw.
+  const callouts = Object.keys(left).map((source) => `> [!note] a\n${source.replace(/^/gm, '> ')}`);
+  const app = await ui(t, { note: { content: ['Fares', ...callouts].join('\n\n') }, invoke: (sub) => sub === '/assets' ? { rest: [],
+    images: [{ source: picture, data_url: 'data:image/png;base64,cG5n' }, { source: pdf, data_url: PDF_URL }] } : undefined });
+  await app.open(); await until(() => app.doc.querySelector('.fn-markdown .fn-pdf'));
+  const breaks = (drawn) => [...app.doc.querySelectorAll(drawn)].map((callout) => callout.querySelectorAll('br').length);
+  assert.deepEqual(breaks('.fn-markdown > blockquote'), Object.values(left));
+  const { content } = await enterEditor(app); await until(() => content.querySelector('.fn-md-callout .fn-pdf'));
+  assert.deepEqual(breaks('.fn-md-callout'), Object.values(left));
+});
+
 test('a PDF picked from the slash menu uploads as it is and shows in the editor', async (t) => {
   const source = 'fieldnotes://asset/cccccccc-cccc-4ccc-8ccc-cccccccccccc';
   const app = await ui(t, { note: { content: 'Bookings' }, invoke: (sub) => sub === '/upload' ? { source } : undefined });
@@ -1362,7 +1491,7 @@ test('a PDF picked from the slash menu uploads as it is and shows in the editor'
   const bytes = Buffer.from('%PDF-1.4\n%%EOF\n');
   Object.defineProperty(picker, 'files', { value: [new app.window.File([bytes], 'Hotel booking.pdf', { type: 'application/pdf' })] });
   picker.dispatchEvent(new app.window.Event('change', { bubbles: true }));
-  await until(() => content.querySelector('figure.fn-md-pdf'));
+  await until(() => content.querySelector('.fn-md-picture > figure.fn-md-pdf'));
   assert.equal(app.calls.find((call) => call.sub === '/upload').body.data, bytes.toString('base64'));
   await until(() => app.note().content === `Bookings\n![Hotel booking.pdf](${source})\n`);
 });
@@ -1695,6 +1824,7 @@ test('the editor shows an embedded note in place until the caret reaches its lin
   const { content, view, caret } = await openEditor(app);
   await until(() => content.querySelector('.fn-md-embed .fn-embed-body strong')?.textContent === 'November');
   caret('![['); await until(() => !content.querySelector('.fn-md-embed'));
+  assert.equal(content.querySelectorAll('.fn-md-image-pending').length, 0);
   view.dispatch({ selection: { anchor: view.state.doc.length } });
   const type = (text) => view.dispatch({ changes: { from: view.state.selection.main.head, insert: text },
     selection: { anchor: view.state.selection.main.head + text.length }, userEvent: 'input.type' });

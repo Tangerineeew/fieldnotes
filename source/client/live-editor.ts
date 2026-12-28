@@ -4,17 +4,21 @@ import { Decoration, EditorView, ViewPlugin, WidgetType, keymap, placeholder, ty
   type ViewUpdate } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { LanguageSupport, ensureSyntaxTree, syntaxTree } from '@codemirror/language';
-import { markdownKeymap, markdownLanguage } from '@codemirror/lang-markdown';
+import { markdown, markdownKeymap, markdownLanguage } from '@codemirror/lang-markdown';
 import type { SyntaxNode } from '@lezer/common';
 import { CALLOUT_LINE, HEADING_LINK, IMAGE_ERROR, REFERENCE_PATTERN, headingLabel, headingLineOf, headingsIn, isNoteId, linkLabel,
   noteHref, renderMarkdownInto, splitTarget, type ImageSources, type LinkText, type ReferenceLinks } from './markdown';
 import { attachmentFiles } from './images';
+import { tablesIn, type NoteTable } from './tables';
 import { isPdf, pdfView } from './pdf';
 import { editorMenu, type MenuItem, type MenuSection, type MenuSource } from './editor-menu';
 import { TREK_PREFIX, cardLines, isTrekTarget, trekChipHtml, trekRef, type TrekObject } from './trek-objects';
 import { maxContentBytes, maxContentChars } from '../shared/limits.json';
 import type { Translate } from './i18n';
 
+
+// `markdownLanguage` with the HTML in it parsed too. Only the language: the support around it also closes tags as they are typed.
+const noteLanguage = markdown({ base: markdownLanguage }).language;
 
 // Typora/MarkText-style live preview: the Markdown text is the only source of truth. Syntax marks are
 // decorations that stay visible (dimmed) around the caret and are hidden everywhere else.
@@ -43,6 +47,8 @@ const INLINE_STYLES: Record<string, [string, string]> = {
   StrongEmphasis: ['fn-md-strong', 'EmphasisMark'], Emphasis: ['fn-md-em', 'EmphasisMark'],
   Strikethrough: ['fn-md-del', 'StrikethroughMark'], InlineCode: ['fn-md-code', 'CodeMark'],
 };
+const HTML_STYLES: Record<string, string> = { TagName: 'fn-md-html-tag', AttributeName: 'fn-md-html-attribute',
+  AttributeValue: 'fn-md-html-value', UnquotedAttributeValue: 'fn-md-html-value', Comment: 'fn-md-mark' };
 
 const assetsField = StateField.define<Assets>({
   create: () => ({ imageSources: {}, references: {} }),
@@ -63,18 +69,24 @@ class ImageWidget extends WidgetType {
     // Only resolved data URLs are rendered; the raw source is never requested from the editor.
     if (isPdf(this.src)) {
       const frame = pdfView(this.src!, this.alt || 'PDF'); frame.classList.add('fn-md-pdf');
-      return frame;
+      return this.onOwnLine(frame);
     }
     if (this.src && /^data:image\//.test(this.src)) {
       const image = document.createElement('img');
       image.className = 'fn-md-image'; image.src = this.src; image.alt = this.alt;
-      return image;
+      return this.onOwnLine(image);
     }
     const chip = document.createElement('span');
     const failure = this.src?.startsWith(IMAGE_ERROR) ? this.src.slice(IMAGE_ERROR.length) : '';
     chip.className = failure ? 'fn-md-image-pending fn-md-image-error' : 'fn-md-image-pending';
     chip.textContent = failure ? `${this.alt || 'image'} · ${failure}` : this.alt || 'image';
     return chip;
+  }
+
+  private onOwnLine(content: HTMLElement) {
+    const picture = document.createElement('span');
+    picture.className = 'fn-md-picture'; picture.append(content);
+    return picture;
   }
 }
 
@@ -162,7 +174,7 @@ class BlockWidget extends WidgetType {
   toDOM(view: EditorView) {
     const wrapper = document.createElement('div');
     wrapper.className = this.className;
-    renderMarkdownInto(wrapper, this.source, this.assets.imageSources, this.assets.references, this.assets.text);
+    this.render(wrapper);
     wrapper.addEventListener('mousedown', (event) => {
       event.preventDefault();
       const href = (event.target as HTMLElement).closest('a')?.getAttribute('href');
@@ -170,6 +182,32 @@ class BlockWidget extends WidgetType {
       view.dispatch({ selection: { anchor: view.posAtDOM(wrapper) } }); view.focus();
     });
     return wrapper;
+  }
+
+  render(wrapper: HTMLElement) {
+    renderMarkdownInto(wrapper, this.source, this.assets.imageSources, this.assets.references, this.assets.text);
+  }
+}
+
+
+// A table as the page shows it. `lead` is what comes before it on its first line, so it is set in as far as its source; `above` is the
+// text it follows in its list item or quote, whose first letter gives the side both start from, as on the page.
+class TableWidget extends BlockWidget {
+  constructor(source: string, assets: Assets, readonly lead: string, readonly above: string) {
+    super(source, assets, `fn-md-table${lead.includes('>') ? ' fn-md-quote' : ''}`);
+  }
+
+  eq(other: TableWidget) { return super.eq(other) && other.lead === this.lead && other.above === this.above; }
+
+  render(wrapper: HTMLElement) {
+    const table = document.createElement('div'); super.render(table);
+    if (this.above) {
+      const lead = document.createElement('span'); const letter = document.createElement('span');
+      lead.className = 'fn-md-table-lead'; lead.textContent = this.lead.replace(/> ?/g, '').replace(/[-*+](?=\s)/g, '•');
+      letter.hidden = true; letter.textContent = /\p{L}/u.exec(this.above)?.[0] ?? '';
+      wrapper.dir = 'auto'; wrapper.append(letter, lead);
+    }
+    wrapper.append(table);
   }
 }
 
@@ -206,6 +244,28 @@ function wikilinks(state: EditorState) {
       pipe: match[2] === undefined ? -1 : start + 2 + match[1].length };
   });
 }
+// HTML that ends at a mark of its own, such as `-->`, rather than at a blank line: text typed under it stays outside.
+const SELF_ENDING = /^<(?:[!?]|(?:script|pre|style|textarea)\b)/i;
+const HTML_BLOCK = /^(?:HTML|Comment|ProcessingInstruction)Block$/;
+// The page decides what is a table, so the editor never draws one the reader would not see.
+const noteTables = (state: EditorState) => {
+  const { references, text } = state.field(assetsField);
+  return tablesIn(state.doc.toString(), references, text);
+};
+const tablesField = StateField.define<NoteTable[]>({
+  create: (state) => noteTables(state),
+  update: (tables, { docChanged, startState, state }) =>
+    docChanged || startState.field(assetsField).references !== state.field(assetsField).references ? noteTables(state) : tables,
+});
+// Whether one of `blocks` covers a stretch; both come in order, so each answer starts from the last.
+type Block = { from: number; to: number };
+function covering(blocks: Block[]) {
+  let at = 0;
+  return ({ from, to }: Block) => {
+    while (blocks[at]?.to < from) at += 1;
+    return blocks[at]?.from <= from && blocks[at].to >= to;
+  };
+}
 // A same-note heading link is always resolved; any other waits for its note.
 const linkState = (assets: Assets, target: string) => {
   const { note } = splitTarget(target);
@@ -233,7 +293,13 @@ function buildDecorations(state: EditorState): DecorationSet {
     return found;
   };
 
-  const links = wikilinks(state);
+  const tables = state.field(tablesField); const inTable = covering(tables); const html: Block[] = [];
+  tree.iterate({ enter: ({ name, from, to }) => {
+    if (inTable({ from, to })) return false;
+    if (HTML_BLOCK.test(name)) html.push({ from, to });
+  } });
+  const drawn = [...tables, ...html].sort((a, b) => a.from - b.from);
+  const inDrawn = covering(drawn); const links = wikilinks(state).filter((link) => !inDrawn(link));
   const embedBlock = (from: number, to: number) =>
     Decoration.replace({ widget: new BlockWidget(state.sliceDoc(from, to), assets, 'fn-md-embed'), block: true }).range(from, to);
   // Trip items on adjacent lines render as their one box until the caret enters any of them; then each line is its own again.
@@ -272,7 +338,38 @@ function buildDecorations(state: EditorState): DecorationSet {
   }
   const inWikilink = (from: number, to: number) => links.some((link) => from >= link.from && to <= link.to);
 
+  // Text typed on the blank line under a table or an HTML block joins it, so while the caret is there the line is part of it.
+  const typedEnd = (to: number) => {
+    const end = lineOf(to).to; const under = lineOf(Math.min(end + 1, state.doc.length));
+    return /^[\s>]*$/.test(under.text) && touches(under.from, under.to) ? under.to : end;
+  };
+  const addCodeLines = (from: number, to: number, cls = 'fn-md-codeblock') => {
+    addLines(from, to, cls);
+    ranges.push(lineClass('fn-md-codeblock-first').range(lineOf(from).from), lineClass('fn-md-codeblock-last').range(lineOf(to).from));
+  };
+  const addHtmlSource = (from: number, to: number) => {
+    addCodeLines(from, to, 'fn-md-codeblock fn-md-html');
+    tree.iterate({ from, to, enter: ({ name, node }) => {
+      if (name !== 'HTMLTag' && !HTML_BLOCK.test(name)) return;
+      node.enter(node.from, 1)?.cursor().iterate((part) => {
+        if (HTML_STYLES[part.name]) ranges.push(markClass(HTML_STYLES[part.name]).range(part.from, part.to));
+      });
+    } });
+  };
+  for (const { from, to } of html) addHtmlSource(from, SELF_ENDING.test(state.sliceDoc(from, to)) ? to : typedEnd(to));
+  for (const table of tables) {
+    const { from } = table; const start = lineOf(from).from; const end = typedEnd(table.to);
+    if (!touches(start, end)) {
+      let holder: SyntaxNode | null = tree.resolveInner(from, 1);
+      while (holder && !/^(?:ListItem|Blockquote)$/.test(holder.name)) holder = holder.parent;
+      const widget = new TableWidget(table.text, assets, state.sliceDoc(start, from), state.sliceDoc(holder?.from ?? from, from));
+      ranges.push(Decoration.replace({ widget, block: true }).range(start, table.to));
+    } else if (table.html) addHtmlSource(from, end); else addLines(from, end, 'fn-md-table-source');
+  }
+
+  const isDrawn = covering(drawn);
   tree.iterate({ enter: ({ name, node, from, to }) => {
+    if (isDrawn({ from, to })) return false;
     const heading = HEADING.exec(name);
     if (heading) {
       ranges.push(lineClass(`fn-md-h fn-md-h${heading[1]}`).range(lineOf(from).from));
@@ -299,6 +396,8 @@ function buildDecorations(state: EditorState): DecorationSet {
         return false;
       }
       case 'Image': {
+        // The parser reads the brackets of `![[…]]` as an image.
+        if (inWikilink(from + 1, to)) return false;
         const url = node.getChild('URL'); const marks = children(node, 'LinkMark');
         const alt = marks.length > 1 ? state.sliceDoc(marks[0].to, marks[1].from) : '';
         const widget = new ImageWidget(url ? assets.imageSources[state.sliceDoc(url.from, url.to)] : undefined, alt);
@@ -334,8 +433,7 @@ function buildDecorations(state: EditorState): DecorationSet {
         return;
       case 'FencedCode': case 'CodeBlock': {
         const active = touches(from, to);
-        addLines(from, to, 'fn-md-codeblock');
-        ranges.push(lineClass('fn-md-codeblock-first').range(lineOf(from).from), lineClass('fn-md-codeblock-last').range(lineOf(to).from));
+        addCodeLines(from, to);
         for (const mark of children(node, 'CodeMark')) syntaxMark(mark.from, mark.to, active);
         const info = node.getChild('CodeInfo');
         if (info) ranges.push(markClass('fn-md-code-info').range(info.from, info.to));
@@ -344,14 +442,7 @@ function buildDecorations(state: EditorState): DecorationSet {
       case 'HorizontalRule':
         if (!onActiveLine(from)) ranges.push(rule.range(from, to));
         return false;
-      case 'Table': {
-        const start = lineOf(from).from; const end = lineOf(to).to;
-        if (touches(start, end)) { addLines(from, to, 'fn-md-table-source'); return false; }
-        ranges.push(Decoration.replace({ widget: new BlockWidget(state.sliceDoc(start, end), assets, 'fn-md-table'), block: true })
-          .range(start, end));
-        return false;
-      }
-      case 'HTMLBlock': case 'HTMLTag': case 'CommentBlock':
+      case 'HTMLTag':
         ranges.push(markClass('fn-md-mark').range(from, to));
         return false;
     }
@@ -659,8 +750,8 @@ export function createLiveEditor(parent: HTMLElement, doc: string, options: Live
   const view = new EditorView({
     parent,
     state: EditorState.create({ doc, extensions: [
-      options.collab || [history(), keymap.of(historyKeymap)], new LanguageSupport(markdownLanguage), EditorView.lineWrapping, bidiLines,
-      assetsField, focusField, previewField, contentLimit, linkOpener.of((href) => follow(view, href)),
+      options.collab || [history(), keymap.of(historyKeymap)], new LanguageSupport(noteLanguage), EditorView.lineWrapping, bidiLines,
+      assetsField, focusField, tablesField, previewField, contentLimit, linkOpener.of((href) => follow(view, href)),
       editorMenu(menuSource(options)),
       placeholder(options.t('Type / for blocks and images, or paste and drop images here', '输入 / 插入图片和块，也可直接粘贴或拖入图片')),
       keymap.of([...formattingKeymap,

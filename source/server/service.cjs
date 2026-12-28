@@ -951,7 +951,8 @@ async function captureSnapshotAssets(ctx, sources, keptBytes = 0, tripId = null)
       image = imageData(content, file ? 'trip file' : 'image');
     } catch (error) {
       // An image that cannot be fetched must not block freezing the note; readers of the snapshot are told why it is missing.
-      if (error instanceof Problem) continue;
+      // TREK refuses a trip file that is gone, or not attached to anything while the trip has Documents off.
+      if (error instanceof Problem || (file && /RESOURCE_FORBIDDEN/.test(error?.message))) continue;
       throw error;
     }
     totalBytes += image.size;

@@ -10734,7 +10734,7 @@ var require_service = __commonJS({
           if (!content) continue;
           image = imageData(content, file ? "trip file" : "image");
         } catch (error) {
-          if (error instanceof Problem) continue;
+          if (error instanceof Problem || file && /RESOURCE_FORBIDDEN/.test(error?.message)) continue;
           throw error;
         }
         totalBytes += image.size;

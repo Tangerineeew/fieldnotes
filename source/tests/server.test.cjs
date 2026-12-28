@@ -447,6 +447,11 @@ test('snapshot editors list and show the trip’s own PDFs, which a saved snapsh
   const odd = await owner.request('POST', '/trip', { action: 'snapshot_save', trip_id: 10, note_id: note.id, version: saved.data.version,
     title: snapshot.title, content: '![a](fieldnotes://trip-file/0/1) ![b](fieldnotes://trip-file/10/12345678901234567)' });
   assert.equal(odd.status, 200, JSON.stringify(odd));
+  // A file TREK refuses, deleted or hidden while the trip has Documents off, is skipped too.
+  const gone = await owner.request('POST', '/trip', { action: 'snapshot_save', trip_id: 10, note_id: note.id, version: odd.data.version,
+    title: snapshot.title, content: '![gone](fieldnotes://trip-file/10/99)' });
+  assert.equal(gone.status, 200, JSON.stringify(gone));
+  assert.equal(count(db, 'snapshot_assets', 'source = ?', 'fieldnotes://trip-file/10/99'), 0);
 });
 
 test('images removed from a note are deleted after a grace window, unless used again, recoverable or kept by a snapshot', async (t) => {

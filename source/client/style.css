@@ -426,11 +426,24 @@ input[dir="auto"] { text-align: left; }
 .fn-md-codeblock { padding-inline: 14px !important; background: var(--bg-secondary); }
 .fn-md-codeblock-first { border-start-start-radius: 9px; border-start-end-radius: 9px; }
 .fn-md-codeblock-last { border-end-start-radius: 9px; border-end-end-radius: 9px; }
+/* HTML in a note: a code block's ground with an outline and a label, as it is read as HTML and not as code. The label floats, so it
+   takes no line of its own, and as generated content it is never selected or copied. */
+.fn-md-html { padding-inline: 13px !important; border-inline-end: 1px solid var(--border-primary); }
+.fn-md-html:not(.fn-md-quote) { border-inline-start: 1px solid var(--border-primary); }
+.fn-md-html.fn-md-codeblock-first { border-top: 1px solid var(--border-primary); }
+.fn-md-html.fn-md-codeblock-last { border-bottom: 1px solid var(--border-primary); }
+.fn-md-html.fn-md-codeblock-first::before { content: 'HTML'; float: inline-end; margin-inline: 8px -6px; color: var(--text-secondary);
+  font: 600 10px/2.2 var(--font-system, sans-serif); letter-spacing: .04em; pointer-events: none; }
+.fn-md-html-tag { color: var(--info, var(--accent)); }
+.fn-md-html-attribute { color: var(--text-secondary); }
+.fn-md-html-value { color: color-mix(in oklch, var(--success, var(--accent)) 72%, var(--text-primary)); }
 .fn-md-code-info { color: var(--text-secondary); font-size: 12px; }
 .fn-md-bullet { display: inline-block; width: 1.1em; color: var(--accent); font-weight: 700; }
 .fn-md-list-number { color: var(--accent); font-variant-numeric: tabular-nums; }
 .fn-md-task { margin: 0; margin-inline-end: .45em; vertical-align: -1px; accent-color: var(--accent); cursor: pointer; }
 .fn-md-hr { display: inline-block; width: 100%; height: 0; border-top: 1px solid var(--border-primary); vertical-align: middle; }
+/* A picture or PDF fills a line of its own, yet stays inline: beside a block, the editor's inline caret stops take empty lines. */
+.fn-md-picture { display: inline-block; width: 100%; vertical-align: top; }
 .fn-md-image { display: block; max-width: 100%; margin: 6px 0; border-radius: 9px; }
 .fn-md-image-pending { padding: 1px 6px; border: 1px dashed var(--border-primary); border-radius: 4px; color: var(--text-secondary);
   font-size: .9em; }
@@ -488,7 +501,9 @@ stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'
 .fn-editor-menu-empty { padding: 14px 10px; color: var(--text-muted); text-align: center; }
 .fn-editor-menu-footer { flex: none; margin: 5px -5px -5px; padding: 7px 12px;
   border-top: 1px solid var(--border-secondary, var(--border-primary)); color: var(--text-muted); font-size: 11px; }
-.fn-md-table { padding: 6px 0; overflow-x: auto; cursor: text; }
+.fn-md-table { display: flex; padding-block: 6px; cursor: text; }
+.fn-md-table > div { flex: 1; min-width: 0; overflow-x: auto; white-space: normal; }
+.fn-md-table-lead { flex: none; white-space: pre; }
 .fn-md-table table { border-collapse: collapse; }
 .fn-md-table th, .fn-md-table td { padding: 6px 10px; border: 1px solid var(--border-primary); }
 .fn-props { display: grid; gap: 2px; margin: 14px 0 4px; padding: 6px 0; border-block: 1px solid var(--border-primary); }
@@ -631,8 +646,9 @@ img.fn-note-icon--large { width: 48px; height: 48px; border-radius: 9px; }
 .fn-editor-source { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0);
   border: 0; }
 .fn-markdown { min-height: 100px; padding: 16px 0 6px; line-height: 1.75; overflow-wrap: anywhere; }
-/* An embedded note reads the same inside the editor as on the page. */
-:is(.fn-markdown, .fn-embed-body) img { display: block; max-width: 100%; height: auto; margin: 8px 0; border-radius: 9px; }
+/* An embedded note reads the same inside the editor as on the page, and so do the pictures in a table or callout. */
+:is(.fn-markdown, .fn-embed-body, .fn-md-table, .fn-md-callout) img { display: block; max-width: 100%; height: auto; margin: 8px 0;
+  border-radius: 9px; }
 :is(.fn-markdown, .fn-embed-body) :is(h1, h2, h3) { line-height: 1.3; text-wrap: balance; }
 :is(.fn-markdown, .fn-embed-body) h1 { font-size: var(--fn-h1); }
 :is(.fn-markdown, .fn-embed-body) h2 { font-size: var(--fn-h2); }

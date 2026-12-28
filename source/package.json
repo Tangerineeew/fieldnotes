@@ -1,6 +1,6 @@
 {
   "name": "trek-fieldnotes-workspace",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "private": true,
   "scripts": {
     "build": "node scripts/build.cjs",

@@ -16,7 +16,7 @@ export type ReferenceLinks = Record<string, ReferenceLink>;
 // How a link the reader cannot open reads: one wording for "no access" and "deleted", so it never confirms the note exists.
 // `callouts` names a callout written without a title, by its kind.
 export type LinkText = { unavailable: string; hint: string; missingHeading?: string; callouts?: Partial<Record<CalloutKind, string>> };
-const LINK_TEXT: LinkText = { unavailable: 'Note you can’t open', hint: 'You don’t have access to this note, or it was deleted.',
+export const LINK_TEXT: LinkText = { unavailable: 'Note you can’t open', hint: 'You don’t have access to this note, or it was deleted.',
   missingHeading: 'This heading is no longer in the note.' };
 const UNAVAILABLE_LINK = '#fieldnotes-unavailable';
 // A link to a heading of the note it sits in; the page scrolls instead of opening anything.
@@ -70,6 +70,8 @@ function callouts(html: string, text: LinkText) {
 // Escapes what would end or restyle Markdown link text, so a title such as "A [draft]" renders literally.
 const linkText = (value: string) => value.replace(/[\\[\]*_`<>]/g, (char) => `\\${char}`);
 const SAFE_URI_REGEXP = /^(?:https?:\/\/|mailto:|fieldnotes:\/\/note\/[0-9a-f-]{36}|\/|#|data:image\/(?:gif|jpeg|png|webp|avif);base64,)/i;
+// How a table cell spans and aligns, in HTML and in what `:-:` renders to.
+const CELL_ATTRIBUTES = ['colspan', 'rowspan', 'align'];
 export const noteHref = (id: string, heading: string) => `fieldnotes://note/${id}${heading ? `#${encodeURIComponent(heading)}` : ''}`;
 
 export function imageSourcesInMarkdown(source: string): string[] {
@@ -130,7 +132,7 @@ const trekOf = (references: ReferenceLinks, target: string) => {
   const link = references[target];
   return link && 'trek' in link ? link.trek : undefined;
 };
-function materializeReferences(source: string, references: ReferenceLinks, text: LinkText, chips: string[]): string {
+export function materializeReferences(source: string, references: ReferenceLinks, text: LinkText, chips: string[]): string {
   return source.replace(REFERENCE_PATTERN, (match, reference: string, label?: string) => {
     const target = reference.trim(); const { note, heading } = splitTarget(target);
     if (isTrekTarget(target)) {
@@ -197,10 +199,22 @@ function groupTrekItems(source: string, references: ReferenceLinks, frames: stri
   return kept.join('\n');
 }
 
+// What a note may hold once it is on the page.
+export const PAGE = {
+  ALLOWED_TAGS: ['p', 'br', 'strong', 'em', 'del', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li',
+    'blockquote', 'pre', 'code', 'hr', 'a', 'img', 'table', 'thead', 'tbody', 'tr', 'th', 'td'],
+  ALLOWED_ATTR: ['href', 'title', 'src', 'alt', 'data-callout', 'data-callout-title', 'data-fold', ...CELL_ATTRIBUTES],
+  // Every value is checked as an address unless its attribute is named here.
+  ALLOWED_URI_REGEXP: SAFE_URI_REGEXP, ADD_URI_SAFE_ATTR: CELL_ATTRIBUTES,
+};
+
+// Pictures come only as Markdown.
+export const IMAGE_TAG = /<img\b[^>]*>/gi;
+
 function renderMarkdown(source: string, imageSources: ImageSources = {}, references: ReferenceLinks = {},
   text: LinkText = LINK_TEXT, depth = 0): string {
   const frames: string[] = []; const pdfs: string[] = []; const chips: string[] = [];
-  const stripped = source.replace(/<img\b[^>]*>/gi, '');
+  const stripped = source.replace(IMAGE_TAG, '');
   const grouped = depth > 0 ? stripped : groupTrekItems(stripped, references, frames);
   const markdown = grouped.replace(EMBED_PATTERN, (match, target: string, label?: string) => {
     if (depth > 0) return match.slice(1);
@@ -208,12 +222,7 @@ function renderMarkdown(source: string, imageSources: ImageSources = {}, referen
     return `\n\n${EMBED_MARK}${frames.length - 1}${EMBED_MARK}\n\n`;
   });
   const html = DOMPurify.sanitize(callouts(marked.parse(materializeImages(materializeReferences(markdown, references, text, chips),
-    imageSources, pdfs), { async: false }), text), {
-    ALLOWED_TAGS: ['p', 'br', 'strong', 'em', 'del', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li',
-      'blockquote', 'pre', 'code', 'hr', 'a', 'img', 'table', 'thead', 'tbody', 'tr', 'th', 'td'],
-    ALLOWED_ATTR: ['href', 'title', 'src', 'alt', 'data-callout', 'data-callout-title', 'data-fold'],
-    ALLOWED_URI_REGEXP: SAFE_URI_REGEXP,
-  });
+    imageSources, pdfs), { async: false }), text), PAGE);
   // Each marker gives way to what it stands for; an embed's stands as a paragraph of its own.
   const marker = (mark: string) => `${mark}(\\d+)${mark}`;
   const restore = (into: string, pattern: string, items: string[]) => items.length
@@ -232,6 +241,15 @@ export function renderMarkdownInto(element: HTMLElement, source: string, imageSo
   element.replaceChildren(range.createContextualFragment(renderMarkdown(source, imageSources, references, text)));
   // Each block takes the direction of its own first letter, so a Hebrew paragraph reads right to left in an English interface.
   element.querySelectorAll<HTMLElement>(TEXT_BLOCKS).forEach((block) => { block.dir = 'auto'; });
+  // A picture or PDF takes a line of its own, so the break written right after it in its paragraph would only add an empty one.
+  element.querySelectorAll('img, .fn-pdf-slot').forEach((picture) => {
+    const block = picture.parentElement!.closest(':not(a, strong, em, del, code)')!;
+    const walker = element.ownerDocument.createTreeWalker(block, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    walker.currentNode = picture;
+    let next = walker.nextNode();
+    while (next?.nodeValue && /^[ \t\n]*$/.test(next.nodeValue)) next = walker.nextNode();
+    if (next instanceof HTMLBRElement) next.remove();
+  });
   element.querySelectorAll<HTMLElement>('.fn-pdf-slot')
     .forEach((slot) => slot.replaceWith(pdfView(imageSources[slot.dataset.source!], slot.dataset.name!)));
   mountTrekChips(element, references);
