@@ -44,8 +44,8 @@ export async function run(page, lang, only = null, task = null) {
   if (go('library-phone')) {
     await phone(page, { locale: lang });
     await open(page, t.country); await open(page, t.region); await open(page, t.main); await wait(2500);
-    // The note itself, closed drawer and scrolled to the top, as it first opens on a phone.
-    await page.click('css=.fn-note-browser-scrim'); await settle(page);
+    // The note itself, scrolled to the top, as it first opens on a phone.
+    await settle(page);
     await top(page); await hideScrollbars(task);
     await shot(page, name('library-phone'), { top: -PHONE.top, height: PHONE.height });
   }
@@ -88,7 +88,7 @@ export async function run(page, lang, only = null, task = null) {
   if (go('comments-phone')) {
     await phone(page, { locale: lang, trip: true });
     await open(page, t.around); await open(page, t.main); await wait(2500);
-    await page.click('css=.fn-note-browser-scrim'); await settle(page);
+    await settle(page);
     await button(page, t.comments); await wait(1500); await settle(page); await hideScrollbars(task);
     await shot(page, name('comments-phone'), { top: -PHONE.top, height: PHONE.height });
   }

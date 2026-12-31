@@ -198,11 +198,15 @@ function createPreviews({ fail, fetchPublic, shownIn }) {
     await sweep(ctx);
   }
 
+  // Reads as many as fit one answer; `rest` names those kept but left for the next.
   async function read(ctx, urls) {
-    if (!urls.length) return {};
-    const rows = await ctx.db.query(`SELECT url, title, description, image, icon, blocked FROM link_previews
-      WHERE url IN (SELECT value FROM json_each(?))`, JSON.stringify(urls));
-    return Object.fromEntries(rows.map(({ url, ...preview }) => [url, preview]));
+    if (!urls.length) return { previews: {}, rest: [] };
+    const rows = await ctx.db.query(`SELECT url, title, description, CASE WHEN later THEN NULL ELSE image END AS image,
+      CASE WHEN later THEN NULL ELSE icon END AS icon, blocked, later FROM (SELECT *, COALESCE(SUM(bytes) OVER
+        (ORDER BY url ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) >= ? AS later
+        FROM link_previews WHERE url IN (SELECT value FROM json_each(?)))`, maxImageBytes, JSON.stringify(urls));
+    return { previews: Object.fromEntries(rows.filter((row) => !row.later).map(({ url, later: _later, ...preview }) => [url, preview])),
+      rest: rows.filter((row) => row.later).map((row) => row.url) };
   }
 
   // Goes out for one address and keeps what it finds; when that is nothing, what was kept before still answers.
@@ -210,7 +214,7 @@ function createPreviews({ fail, fetchPublic, shownIn }) {
     const url = previewKey(raw) || fail(400, 'Invalid value: {field}.', { field: 'link' });
     const found = await look(url);
     if (!found?.title && !found?.image) {
-      const kept = await read(ctx, [url]);
+      const { previews: kept } = await read(ctx, [url]);
       if (!found || kept[url]?.title || kept[url]?.image) return kept;
     }
     await store(ctx, new Map([[url, found]]));

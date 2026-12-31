@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import type { Translate } from './i18n';
 import { firstGrapheme } from './note-icon';
 
@@ -25,6 +25,7 @@ export function useCollaborators() {
   const [candidates, setCandidates] = useState<Person[]>([]);
   const [drafts, setDrafts] = useState<Record<string, Choice>>({});
   const [state, setState] = useState<'reading' | 'read' | 'failed'>('reading');
+  const shown = useRef(0);
   const current = (userId: number): Choice => items.find((item) => item.user_id === userId)?.role || 'none';
   const people = [...items.map((item) => item.user), ...candidates.filter((person) => !items.some((item) => item.user_id === person.id))];
   const changes = people.filter((person) => (drafts[String(person.id)] ?? current(person.id)) !== current(person.id))
@@ -32,13 +33,16 @@ export function useCollaborators() {
   return {
     people, current, drafts, setDrafts, changes, state,
     // Shows who `read` finds. What another note or folder showed goes first, so nothing chosen for it can be saved here.
+    // An answer that comes once something else is shown is dropped.
     async load(read: () => Promise<{ collaborators: Collaborator[]; candidates: Person[] }>) {
-      this.show(null);
-      try { this.show(await read()); } catch { setState('failed'); }
+      this.show(null); const asked = shown.current;
+      const result = await read().catch(() => null);
+      if (asked !== shown.current) return;
+      if (result) this.show(result); else setState('failed');
     },
     // `null` clears everything, for viewers who may not manage access.
     show(result: { collaborators: Collaborator[]; candidates: Person[] } | null) {
-      setState(result ? 'read' : 'reading');
+      shown.current += 1; setState(result ? 'read' : 'reading');
       setItems((result?.collaborators || []).map((item) => ({ ...item, user: { ...item.user, id: item.user_id } })));
       setCandidates(result?.candidates || []); setDrafts({});
     },

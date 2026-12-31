@@ -15,11 +15,12 @@ export class RequestError extends Error {
 // that budget refills: it is asked again after a growing pause.
 export const PAUSES = [1000, 2000, 4000];
 export const isBusy = (error: unknown) => error instanceof RequestError && (error.code === 503 || error.code === 429);
-export async function whenIdle<T>(request: () => Promise<T>, pauses = PAUSES): Promise<T> {
+export async function whenIdle<T>(request: () => Promise<T>, pauses = PAUSES, onWait = () => {}): Promise<T> {
   for (const pause of pauses) {
     try { return await request(); }
     catch (error) {
       if (!isBusy(error)) throw error;
+      onWait();
       await new Promise((resolve) => setTimeout(resolve, pause));
     }
   }
@@ -33,11 +34,11 @@ const REPEATABLE: Record<string, string[] | true> = { '/references': true, '/ass
   '/trip': ['list', 'folders', 'comments', 'backlinks', 'days', 'files', 'file', 'objects', 'deleted', 'reference', 'link_targets',
     'previews', 'assets', 'can_edit', 'links', 'take_note', 'snapshot_history', 'snapshot_version', 'upload', 'begin_note', 'begin_library',
     'open_note'] };
-export function patient(invoke: Invoke): Invoke {
+export function patient(invoke: Invoke, onWait?: () => void): Invoke {
   return <T,>(path: string, options?: { method: string; body: unknown }) => {
     const repeatable = !options || REPEATABLE[path];
     const again = Array.isArray(repeatable) ? repeatable.includes((options!.body as { action: string }).action) : repeatable;
-    return again ? whenIdle(() => invoke<T>(path, options)) : invoke<T>(path, options);
+    return again ? whenIdle(() => invoke<T>(path, options), PAUSES, onWait) : invoke<T>(path, options);
   };
 }
 

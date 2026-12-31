@@ -1,3 +1,6 @@
+import type React from 'react';
+
+
 export type IconName = 'folder' | 'folder-plus' | 'note' | 'note-plus' | 'library' | 'refresh' | 'search' | 'sort' | 'check'
   | 'trash' | 'edit' | 'settings' | 'close' | 'chevron-left' | 'chevron-right' | 'chevron-down' | 'sidebar' | 'share' | 'comment'
   | 'snapshot' | 'reopen' | 'history' | 'outline' | 'import' | 'copy' | 'open';
@@ -58,4 +61,12 @@ export function iconElement(doc: Document, path: string, className = 'fn-icon', 
   if (mirror) svg.setAttribute('data-mirror', '');
   const shape = doc.createElementNS(svg.namespaceURI, 'path'); shape.setAttribute('d', path); svg.append(shape);
   return svg;
+}
+
+// An icon-only button: its one label is both what a screen reader hears and the tooltip.
+export function IconButton({ label, icon, variant = 'ghost', className, children, ...rest }: {
+  label: string; icon: IconName; variant?: 'ghost' | 'secondary' | 'danger'; className?: string; children?: React.ReactNode;
+} & Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'title' | 'aria-label' | 'className' | 'type'>) {
+  return <button type="button" className={`trek-btn trek-btn--${variant} fn-icon-button${className ? ` ${className}` : ''}`}
+    aria-label={label} title={label} {...rest}><Icon name={icon} />{children}</button>;
 }

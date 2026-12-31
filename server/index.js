@@ -798,16 +798,21 @@ var require_previews = __commonJS({
         await sweep(ctx);
       }
       async function read(ctx, urls) {
-        if (!urls.length) return {};
-        const rows = await ctx.db.query(`SELECT url, title, description, image, icon, blocked FROM link_previews
-      WHERE url IN (SELECT value FROM json_each(?))`, JSON.stringify(urls));
-        return Object.fromEntries(rows.map(({ url, ...preview }) => [url, preview]));
+        if (!urls.length) return { previews: {}, rest: [] };
+        const rows = await ctx.db.query(`SELECT url, title, description, CASE WHEN later THEN NULL ELSE image END AS image,
+      CASE WHEN later THEN NULL ELSE icon END AS icon, blocked, later FROM (SELECT *, COALESCE(SUM(bytes) OVER
+        (ORDER BY url ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) >= ? AS later
+        FROM link_previews WHERE url IN (SELECT value FROM json_each(?)))`, maxImageBytes, JSON.stringify(urls));
+        return {
+          previews: Object.fromEntries(rows.filter((row) => !row.later).map(({ url, later: _later, ...preview }) => [url, preview])),
+          rest: rows.filter((row) => row.later).map((row) => row.url)
+        };
       }
       async function fetch(ctx, raw) {
         const url = previewKey(raw) || fail(400, "Invalid value: {field}.", { field: "link" });
         const found = await look(url);
         if (!found?.title && !found?.image) {
-          const kept = await read(ctx, [url]);
+          const { previews: kept } = await read(ctx, [url]);
           if (!found || kept[url]?.title || kept[url]?.image) return kept;
         }
         await store(ctx, /* @__PURE__ */ new Map([[url, found]]));
@@ -11293,7 +11298,7 @@ var require_service = __commonJS({
       return { images, rest };
     }
     async function linkPreviews(ctx, userId, input, trip = null) {
-      if (!Array.isArray(input.urls) || !input.urls.length || input.urls.length > (input.fetch ? 1 : assetBatch)) {
+      if (!Array.isArray(input.urls) || !input.urls.length || input.urls.length > (input.fetch ? 1 : referenceBatch)) {
         fail(400, "Invalid value: {field}.", { field: "link" });
       }
       const urls = input.urls.map((url) => text(url, 2048, "link"));
@@ -11307,7 +11312,7 @@ var require_service = __commonJS({
       const note = trip ? (await tripNotes(ctx, trip)).notes.find((item) => item.id === id2(input.note_id) && !item.unavailable) : await readable(ctx, userId, input.note_id);
       if (!note) fail(404, "Linked note not found.");
       const shown = new Set(styledLinks(note.content));
-      return { previews: await previews.read(ctx, urls.filter((url) => shown.has(url))) };
+      return previews.read(ctx, urls.filter((url) => shown.has(url)));
     }
     async function captureSnapshotAssets(ctx, sources, { keptBytes = 0, tripId = null, signal = AbortSignal.timeout(TIMEOUT_MS) } = {}) {
       if (sources.length > maxSnapshotAssets) fail(400, "A snapshot can include at most {count} images.", { count: maxSnapshotAssets });
@@ -11772,6 +11777,24 @@ ${propertyText(note.properties)}`);
       } else fail(400, "Unknown action.");
       return tripComments(ctx, trip, noteId);
     }
+    async function tripPage(ctx, trip, notes, whoAsks) {
+      const unread = (error) => problemOf(error)?.status === 403 ? false : void 0;
+      const canEdit = await requireTripEdit(ctx, trip.id).then(() => true, unread);
+      const part = async (read) => {
+        try {
+          return await read();
+        } catch (error) {
+          unread(error);
+          return void 0;
+        }
+      };
+      const [folders, days, deleted] = await Promise.all([
+        part(() => tripFolderList(ctx, trip.id)),
+        part(() => notes.some((note) => note.day_id) ? ctx.trips.getDays(trip.id) : []),
+        part(() => canEdit ? tripDeletedAction(ctx, trip, whoAsks, { action: "deleted" }) : canEdit === false ? [] : void 0)
+      ]);
+      return { folders, days, deleted, can_edit: canEdit };
+    }
     async function tripAction2(raw, ctx, authenticatedUserId = null) {
       const sender = authenticatedUserId ?? raw.actor_id;
       if (raw.action === "part" || raw.parts_id) {
@@ -11814,6 +11837,7 @@ ${propertyText(note.properties)}`);
       }
       if (input.action === "list") {
         const listed = await tripNotes(ctx, trip, sender ? (await whoAsks()).reader : void 0);
+        if (input.page === true) Object.assign(listed, await tripPage(ctx, trip, listed.notes, whoAsks));
         const search = text(input.q || "", 120, "search");
         if (!search) return listed;
         const found = listed.notes.flatMap((note) => {

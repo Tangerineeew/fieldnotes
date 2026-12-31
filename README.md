@@ -94,7 +94,7 @@ The editor is built on Markdown and follows the conventions of common Markdown e
 
 <table>
 <tr>
-<td width="50%" valign="top"><p><b>🔍 Search</b><br>Search covers wherever you are: all notes from "All notes", or just one folder once you open it. A note must hold every word you type; ones with it in the title come first, and the rest show the passage that matched.</p></td>
+<td width="50%" valign="top"><p><b>🔍 Search</b><br>Search covers wherever you are: all notes from "All Notes", or just one folder once you open it. A note must hold every word you type; ones with it in the title come first, and the rest show the passage that matched.</p></td>
 <td width="50%" valign="top"><p><b>↕️ Sorting</b><br>Sort by name, creation date or last change, ascending or descending. Names compare numbers by value, so "Day 2" comes before "Day 10". Your chosen order is remembered for next time.</p></td>
 </tr>
 <tr>

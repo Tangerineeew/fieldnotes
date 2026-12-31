@@ -10,12 +10,20 @@ export const OUT = path.join(WORK, 'raw');
 fs.mkdirSync(OUT, { recursive: true });
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Fieldnotes reopens the note this tab was last on, so each shot starts from a tab that remembers none.
+async function fresh(page, theme) {
+  const source = 'if (top === self) sessionStorage.clear()';
+  const { identifier } = await page.cdp('Page.addScriptToEvaluateOnNewDocument', { source });
+  await page.goto(`http://localhost:4317/preview?theme=${theme}`);
+  await page.cdp('Page.removeScriptToEvaluateOnNewDocument', { identifier });
+  await page.waitForSelector('iframe');
+}
+
 export async function setup(page, { theme = 'light', trip = false, locale = 'en', width = 1200, height = 1100 } = {}) {
   // The preview places the frame 500px in, so the window widens with it rather than cutting its edge off.
   const viewport = Math.max(2000, width + 540);
   await page.cdp('Emulation.setDeviceMetricsOverride', { width: viewport, height, deviceScaleFactor: 2, mobile: false });
-  await page.goto(`http://localhost:4317/preview?theme=${theme}`);
-  await page.waitForSelector('iframe');
+  await fresh(page, theme);
   await page.evaluate(({ trip, locale, width }) => {
     const original = window.ctx;
     window.ctx = () => { const context = original(); context.locale = locale; context.formats.locale = locale; return context; };
@@ -35,8 +43,7 @@ export const PHONE = { width: 390, height: 844, top: 54, bottom: 24 };
 
 export async function phone(page, { theme = 'dark', trip = false, locale = 'en' } = {}) {
   await page.cdp('Emulation.setDeviceMetricsOverride', { width: 1200, height: 1000, deviceScaleFactor: 2, mobile: false });
-  await page.goto(`http://localhost:4317/preview?theme=${theme}`);
-  await page.waitForSelector('iframe');
+  await fresh(page, theme);
   await page.evaluate(({ trip, locale, PHONE }) => {
     const original = window.ctx;
     window.ctx = () => { const context = original(); context.locale = locale; context.formats.locale = locale;
@@ -48,7 +55,9 @@ export async function phone(page, { theme = 'dark', trip = false, locale = 'en' 
       margin-block: ${top}px ${bottom}px; } body { background: ${original().tokens['--bg-secondary']} !important; }`;
     document.head.append(style);
     document.querySelectorAll('body > *:not(:has(iframe)):not(iframe)').forEach((node) => { node.style.visibility = 'hidden'; });
-    const box = document.getElementById('trip'); box.checked = trip; box.dispatchEvent(new Event('change'));
+    const box = document.getElementById('trip'); box.checked = trip;
+    // Loaded again at a phone's width, as Fieldnotes decides on loading whether the note browser starts open.
+    const frame = document.querySelector('iframe'); frame.src = frame.src;
   }, { trip, locale, PHONE });
   await wait(2000);
 }

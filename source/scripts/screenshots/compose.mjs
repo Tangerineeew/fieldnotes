@@ -17,7 +17,7 @@ const CROP = {
   bring: { x: 412, y: 604, w: 512, h: 150 },
   properties: { x: 360, y: 380, w: 640, h: 250 },
   deleted: { x: 110, y: 183, w: 1141, h: 420 },
-  trip: { x: 110, y: 124, w: 1141, h: 586 },
+  trip: { x: 110, y: 124, w: 1141, h: 622 },
   comments: { x: 310, y: 162, w: 1075, h: 678 },
   cards: { x: 311, y: 163, w: 765, h: 945 },
 };

@@ -47,7 +47,8 @@ async function ui(t, options = {}) {
   const rect = () => ({ x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 });
   window.scrollTo = (_x, y) => calls.push({ scrolled: y });
   window.Range.prototype.getClientRects = () => []; window.Range.prototype.getBoundingClientRect = rect;
-  window.ResizeObserver = class { constructor(run) { this.run = run; } observe() { this.run(); } disconnect() {} };
+  window.ResizeObserver = class { constructor(run) { this.run = run; }
+    observe() { this.run(); } disconnect() {} };
   const doc = window.document;
   const calls = [];
   const confirmations = [];
@@ -90,8 +91,19 @@ async function ui(t, options = {}) {
   window.trek = {
     context,
     onContext(callback) { onContext = callback; callback(context); return () => {}; },
+    // A trip page's list brings the rest of the page along, each part as a test answers it on its own, but for those that fail; with
+    // `older`, as from a Fieldnotes that knows of none.
     async invoke(sub, init) {
-      calls.push({ sub, ...init });
+      calls.push({ sub, ...init }); const answer = await this.answer(sub, init);
+      if (!init?.body?.page || !answer?.notes || options.older) return answer;
+      const part = (action) => this.answer(sub, { ...init, body: { action, trip_id: init.body.trip_id } });
+      const list = async (action) => { const found = await part(action);
+        return found?.error ? undefined : Array.isArray(found) ? found : []; };
+      const refused = (await part('can_edit'))?.error;
+      return { folders: await list('folders'), days: await list('days'), deleted: await list('deleted'),
+        can_edit: refused ? undefined : true, ...answer };
+    },
+    async answer(sub, init) {
       // Links are asked about a batch at a time, by the library and a trip page alike; a test answers for each, by `references`.
       const links = sub === '/references' || (sub === '/trip' && init.body.action === 'reference') ? init.body : null;
       if (links && options.references) return { rest: [], references: links.refs.map((ref) =>
@@ -750,10 +762,9 @@ test('switching library chooses the tab at the tap and slides the other library 
 
 test('a tap that comes while a note is still filling in is kept, and runs once it has', async (t) => {
   let arrive;
-  const app = await ui(t, { invoke: (sub) => sub.startsWith('/backlinks')
-    ? new Promise((resolve) => { arrive = () => resolve({ links: [], mentions: [] }); }) : undefined });
-  await app.open();
-  await until(() => arrive);
+  const app = await holding(t, (route) => route.startsWith('/note?') && route.includes(PAIR[1].id)
+    ? new Promise((resolve) => { arrive = () => resolve(PAIR[1]); }) : undefined);
+  await app.open('Note1'); rowOf(app, 'Note2', '.fn-mini-finder').click(); await until(() => arrive);
   const back = app.doc.querySelector('.fn-reader-back');
   assert.equal(back.disabled, false);
   back.click(); back.click();
@@ -761,6 +772,32 @@ test('a tap that comes while a note is still filling in is kept, and runs once i
   assert.ok(app.doc.querySelector('.fn-layout-reader'));
   arrive();
   await until(() => !app.doc.querySelector('.fn-layout-reader'));
+});
+
+test('reading around a note locks nothing', async (t) => {
+  const late = { notes: [{ id: 'late', title: 'Late', snippet: '' }], mentions: [] };
+  for (const [trip, asked, buttons] of [
+    [false, ['/backlinks', '/collaborators', '/previews', 'trip links'], ['Edit', 'Sharing', 'Delete Note']],
+    [true, ['trip backlinks', 'trip comments', 'trip previews'], ['Edit Snapshot', 'Version History', 'Remove from Trip']]]) {
+    const answers = [];
+    const app = await holding(t, (route) => asked.some((name) => route.startsWith(name))
+      ? new Promise((resolve) => { answers.push(() => resolve(/comments/.test(route) ? [] : late)); }) : undefined,
+    { trip, notes: PAIR.map((note) => ({ ...note, content: '[x](https://a.example.test/ "mention")', mode: 'snapshot' })) });
+    await until(() => rowOf(app, 'Note1')); await app.open('Note1'); await until(() => answers.length >= 3);
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    for (const name of buttons) assert.equal(button(app, name).disabled, false, name);
+    assert.doesNotMatch(app.doc.body.textContent, /Working…/);
+    // What comes once the reader has gone on to another note stays off its page.
+    const first = answers.splice(0); await toBeside(app, 'Note2'); first.forEach((answer) => answer()); await settle();
+    assert.equal(app.doc.querySelector('.fn-backlinks'), null);
+    answers.forEach((answer) => answer()); await until(() => /Late/.test(app.doc.querySelector('.fn-backlinks')?.textContent));
+  }
+  // Links that fail once their note is gone say nothing, and so leave Undo in place.
+  let fail; const app = await holding(t, (route) => route === '/references'
+    ? new Promise((resolve) => { fail = () => resolve({ error: 'x', status: 400 }); }) : undefined,
+  { notes: [{ ...PAIR[0], content: `[[${KYOTO}]]` }] });
+  await app.open('Note1'); app.click('Delete Note'); const toast = () => app.doc.querySelector('.fn-toast')?.textContent;
+  await until(() => /Undo/.test(toast())); fail(); await settle(); assert.match(toast(), /Undo/);
 });
 
 test('a note page keeps the note central with a small Finder beside it, shares in a window, and goes back to the note', async (t) => {
@@ -1636,22 +1673,42 @@ test('Markdown strips active content and keeps image requests behind resolved re
 });
 
 test('a table cell keeps only its spans and alignment', async (t) => {
-  const app = await ui(t, { note: { content: 'Fares\n\n<table><tr><td colspan="2" rowspan="3" align="center" style="color:red" '
-    + 'onclick="window.pwned=1">JR</td></tr></table>\n\n| Yen |\n|--:|\n| 170 |\n| 2099-01-01 09:30 |\n| 09:30<br>10:30<br>11:30 |\n'
-    + '| 登顶可以看到全城，傍晚光线最好 |\n| Reservations recommended |\n| ![Castle](data:image/png;base64,AA==) |' } });
+  const app = await ui(t, { note: { title: '周末去月亮图书馆借书', content: '## 周末去纸船镇赶集\n\n## 纸船镇 Check In和领取借书卡\n\n'
+    + '<table><tr><td colspan="2" rowspan="3" align="center" style="color:red" onclick="window.pwned=1">JR</td></tr></table>\n\n'
+    + '| 纸船之旅（スターダスト予約） |\n|--:|\n| 170 |\n| 2099-01-01 09:30 |\n| 09:30<br>10:30<br>11:30 |\n'
+    + '| 每次活动两小时，在“**故事角**”画一只猫 |\n| 会飞的图书馆两日故事集(MOON月亮) |\n'
+    + '| ムーンライブラリーの一日券（Moon Pass） |\n| Storytelling downstairs |\n| ![Castle](data:image/png;base64,AA==) |' },
+  invoke: (sub) => sub.startsWith('/history') ? { current: { edited_at: '2026-09-21T08:00:00Z', editors: [] }, versions: [] }
+    : undefined });
   await app.open(); await until(() => app.doc.querySelector('.fn-markdown td'));
   const cells = (root) => [...app.doc.querySelectorAll(`${root} td`)]
     .map((cell) => [...cell.attributes].map(({ name, value }) => `${name}=${value}`).sort());
-  // Only a longer text or a picture asks for room; a date, or times on lines of their own, stay as they are.
-  const room = (name, size) => ['align=right', `style=--fn-${name}: ${size};`];
+  // Only a longer text may wrap, and only a picture asks for room; a date, or times on lines of their own, stay as they are.
+  const long = ['align=right', 'class=fn-long'];
   const kept = [['align=center', 'colspan=2', 'rowspan=3'], ['align=right'], ['align=right'], ['align=right'],
-    room('cell', '6em'), room('cell', '8em'), room('picture', '24px')];
+    long, long, long, long, ['align=right', 'style=--fn-picture: 24px;']];
+  // Where a line may end: between words, with a mark or a single letter staying beside its word. What is in braces keeps to one line.
+  const lines = { h2: ['周末去|纸船镇|赶集', '纸船镇 {Check In}和|领取|借书卡'], th: ['纸船之旅|（{スターダスト}|予約）'],
+    td: ['每次|活动两|小时，在|“故事角”画|一只猫', '会飞的|图书馆两日|故事集|({MOON}|月亮)',
+      '{ムーンライブラリー}の|一日券|（{Moon Pass}）'] };
+  const marked = (cell) => cell.innerHTML.replaceAll('<wbr>', '|')
+    .replace(/<span class="fn-phrase">(.*?)<\/span>/g, '{$1}').replace(/<[^>]+>/g, '');
   Object.defineProperty(app.window.HTMLImageElement.prototype, 'naturalWidth', { get: () => 24 });
   // The page and the editor draw a table under the same class, so its styles are the same in both.
   const check = (root) => {
     app.doc.querySelector(`${root} td img`).dispatchEvent(new app.window.Event('load')); assert.deepEqual(cells(root), kept);
+    for (const [tag, texts] of Object.entries(lines)) {
+      const shown = [...app.doc.querySelectorAll(`${root} ${tag}`)].map((node) => marked(node));
+      if (shown.length) assert.deepEqual(shown.filter((text) => text.includes('|')), texts, tag);
+    }
   };
   check('.fn-markdown.fn-rendered');
+  // The windows about a note mark its title as its page does.
+  app.click('Version History'); await until(() => app.doc.querySelector('.fn-modal-header'));
+  for (const title of ['.fn-detail-header h2', '.fn-modal-header h2 > span:last-child', '.fn-history-title']) {
+    assert.equal(marked(app.doc.querySelector(title)), '周末去|月亮|图书馆|借书', title);
+  }
+  app.doc.querySelector('.fn-modal-close').click(); await until(() => !app.doc.querySelector('.fn-modal-header'));
   app.click('Edit'); await until(() => app.doc.querySelector('.fn-md-table'));
   check('.fn-md-table > .fn-rendered');
 });
@@ -2298,7 +2355,7 @@ test('coming back reopens the note at its place, and TREK keeps no saved text', 
   const note = (await tripUi(t, {}, {}, { session })).note();
   await until(() => JSON.parse(session.get('1 trip place') || '{}').note === note.id);
   const again = await ui(t, { trip: true, session, note, invoke: (sub, init) => sub !== '/trip' ? undefined
-    : init.body.action === 'days' ? new Promise((resolve) => setTimeout(resolve, 30, []))
+    : init.body.action === 'take_note' ? new Promise((resolve) => setTimeout(resolve, 30, null))
       : init.body.action === 'list' ? { trip: { id: 10, title: 'Japan trip' }, notes: [note] } : [] });
   await until(() => again.doc.querySelector('.fn-layout-reader .fn-markdown')?.textContent.includes('IC card'));
 });
@@ -3279,6 +3336,13 @@ test('late comments stay with their note', async (t) => {
   await app.open('Note1'); hold = true; await until(() => answer); app.window.setInterval = real;
   await toBeside(app, 'Note2'); await until(() => /about 2/.test(app.doc.querySelector('.fn-side-panels').textContent));
   answer(); await settle(); assert.doesNotMatch(app.doc.querySelector('.fn-side-panels').textContent, /about 1/);
+  // A comment that could not be sent leaves those still being read to arrive.
+  let arrive; const slow = await holding(t, (route, body) => route === 'trip comment_add' ? { error: 'No.', status: 403 }
+    : route === 'trip comments' ? new Promise((resolve) => { arrive = () => resolve(said(body.note_id)); }) : undefined, { trip: true });
+  await slow.open('Note1'); await until(() => arrive); const panel = slow.doc.querySelector('.fn-side-panels');
+  slow.input('.fn-side-panels textarea', 'Hello'); panel.querySelector('textarea').closest('form')
+    .dispatchEvent(new slow.window.Event('submit', { bubbles: true, cancelable: true }));
+  await until(() => /No\./.test(alerted(slow))); arrive(); await until(() => /about 1/.test(panel.textContent));
 });
 
 test('Retry asks for what holds it', async (t) => {
@@ -3307,8 +3371,12 @@ test('Retry asks for what holds it', async (t) => {
 test('Refresh finishes a first load', async (t) => {
   const refreshed = async (route, answer, options) => { let down = true;
     const app = await holding(t, (asked, body) => down && asked === route ? BUSY : answer?.(asked, body), options);
-    await until(() => /busy/.test(alerted(app))); await settle(); down = false; app.click('Refresh'); return app; };
-  for (const route of ['trip list', 'trip can_edit', 'trip days']) {
+    if (route === 'trip list') await until(() => /busy — retrying/.test(app.doc.querySelector('.fn-toast')?.textContent));
+    await until(() => /busy/.test(alerted(app))); await settle();
+    if (/can_edit|days|folders/.test(route)) assert.ok(rowOf(app, 'Note2'), route);
+    down = false; app.click('Refresh'); return app; };
+  // Whatever else fails, the notes a trip lists are shown.
+  for (const route of ['trip list', 'trip take_note', 'trip can_edit', 'trip days', 'trip folders']) {
     const app = await refreshed(route, undefined, { trip: true });
     await until(() => button(app, 'Add from Library…')); await until(() => rowOf(app, 'Note2')); assert.equal(alerted(app), '');
   }
@@ -3321,6 +3389,26 @@ test('Refresh finishes a first load', async (t) => {
   await until(() => [...session.keys()].some((key) => /draft/.test(key)));
   const back = await refreshed('/trips', undefined, { session });
   await until(() => back.doc.querySelector('#title')?.value === 'Kept words');
+});
+
+test('a trip page works with an older Fieldnotes', async (t) => {
+  const folder = { id: '22222222-2222-2222-2222-222222222222', parent_id: null, name: 'Kansai', visibility: 'private', role: 'editor',
+    can_manage: true };
+  const removed = { id: '33333333-3333-4333-8333-333333333333', title: 'Removed', mode: 'live', deleted_at: '2026-12-30T08:00:00Z',
+    purge_at: '2027-01-29T08:00:00Z' };
+  for (const [older, edits] of [[true, true], [true, false], [false, true]]) {
+    const app = await holding(t, (route) => route === 'trip folders' ? [folder] : route === 'trip deleted' && edits ? [removed]
+      : route === 'trip can_edit' && !edits ? { error: 'No.', status: 403 } : undefined, { trip: true, older });
+    await until(() => rowOf(app, 'Kansai')); assert.equal(alerted(app), '');
+    assert.equal(Boolean(button(app, 'Add from Library…')), edits);
+    assert.equal(/Recently deleted/i.test(app.doc.querySelector('.fn-finder-card').textContent), edits);
+    // Searching reads the notes alone.
+    const from = app.calls.length; app.input('#search', 'Note');
+    app.doc.querySelector('#search').closest('form').dispatchEvent(new app.window.Event('submit', { bubbles: true, cancelable: true }));
+    await until(() => /Results for/.test(app.doc.body.textContent)); await settle();
+    const asked = app.calls.slice(from).filter((call) => call.sub === '/trip').map((call) => [call.body.action, Boolean(call.body.page)]);
+    assert.deepEqual(asked, [['list', false]]); assert.ok(button(app, 'Clear Search'));
+  }
 });
 
 test('links are asked for together', async (t) => {

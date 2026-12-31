@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Icon } from './icons';
+import { Words } from './words';
 import { NoteIcon } from './note-icon';
 import type { Invoke } from './api';
 import type { Translate } from './i18n';
@@ -92,7 +93,7 @@ export function HistoryView({ noteId, current, invoke, locale, t, busy, render, 
       </div>
       {shown && <>
         {shown.icon && <NoteIcon icon={shown.icon} className="fn-note-icon--large" />}
-        <h2 className="fn-history-title"><bdi>{shown.title}</bdi></h2>
+        <h2 className="fn-history-title"><bdi><Words text={shown.title} /></bdi></h2>
         {render(shown.content, chosen)}
       </>}
     </article>

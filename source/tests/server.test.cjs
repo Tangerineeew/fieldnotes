@@ -467,6 +467,19 @@ test('only an editor’s choice fetches a preview; readers see what is kept', as
   // A reader learns of no address their note does not show with a look, kept though it may be.
   assert.deepEqual(Object.keys((await read(member, [PAGE, other, 'https://plain.example.test/'])).data.previews), [PAGE]);
   assert.equal((await read(outsider, [PAGE])).status, 404);
+  // A note full of links is answered at once, up to what one answer holds.
+  const pages = Array.from({ length: 40 }, (_, at) => `https://p${at + 10}.example.test/`);
+  const full = await create(owner, { content: pages.map((url) => `[x](${url} "mention")`).join(' ') });
+  for (const url of pages) await fetchPreview(owner, url);
+  const all = async (urls) => (await read(owner, urls, { note_id: full.id })).data;
+  const calls = owner.ctx.db.calls; const { previews, rest } = await all(pages);
+  assert.deepEqual([Object.keys(previews).length, rest], [40, []]); assert.ok(owner.ctx.db.calls - calls < 8);
+  db.prepare('UPDATE link_previews SET bytes = 3000000 WHERE url IN (?, ?, ?)').run(...pages.slice(0, 3));
+  const some = await all(pages.slice(0, 3)); assert.deepEqual([Object.keys(some.previews), some.rest], [pages.slice(0, 2), [pages[2]]]);
+  // One larger than an answer still goes out, by itself.
+  db.prepare('UPDATE link_previews SET bytes = 5000000 WHERE url = ?').run(pages[0]);
+  assert.deepEqual((await all(pages.slice(0, 3))).rest, pages.slice(1, 3));
+  assert.deepEqual(Object.keys((await all(some.rest)).previews), some.rest);
   assert.equal((await read(owner, [PAGE], {})).status, 400);
   assert.equal((await read(owner, [PAGE, other], { note_id: note.id, fetch: true })).status, 400);
 
@@ -1486,6 +1499,26 @@ test('trip-created notes persist their private source, live link and trip folder
 
   const readOnlyMember = host(2, { trips: { 10: { members: [1, 2], data: { id: 10, user_id: 1 }, canEditTrip: false } } });
   assert.equal((await readOnlyMember.request('POST', '/trip', { action: 'can_edit', trip_id: 10 })).status, 403);
+  // A trip's page gets all it shows in one answer, each part as it is told on its own.
+  const removed = await create(owner); await link(owner, removed); await unlink(owner, removed.id);
+  const page = async (h) => (await h.request('POST', '/trip', { action: 'list', trip_id: 10, page: true })).data;
+  const part = async (action) => (await owner.request('POST', '/trip', { action, trip_id: 10 })).data;
+  const whole = await page(owner);
+  for (const name of ['folders', 'deleted']) assert.deepEqual(whole[name], await part(name), name);
+  assert.deepEqual(whole.notes, (await part('list')).notes);
+  assert.deepEqual([whole.deleted.length, whole.can_edit, whole.days], [1, true, []]);
+  const theirs = await page(readOnlyMember); assert.deepEqual([theirs.can_edit, theirs.deleted, theirs.folders.length], [false, [], 1]);
+  await link(owner, await create(owner), 10, 'live', 101); assert.deepEqual((await page(owner)).days, await part('days'));
+  assert.equal('folders' in (await part('list')), false);
+  // A part that cannot be read is left out, and the rest still told.
+  const broken = host(1); const { query } = broken.ctx.db; const refuse = async () => { throw new Error('rate limit exceeded'); };
+  broken.ctx.db.query = (sql, ...args) => (/removed_at >= /.test(sql) ? refuse() : query.call(broken.ctx.db, sql, ...args));
+  broken.ctx.trips.getDays = refuse; const partly = await page(broken);
+  assert.deepEqual([partly.notes.length > 0, partly.folders.length, partly.can_edit, partly.deleted, partly.days],
+    [true, 1, true, undefined, undefined]);
+  broken.ctx.meta.delete = refuse; const unsure = await page(broken);
+  assert.deepEqual([unsure.folders.length, 'can_edit' in unsure, 'deleted' in unsure], [1, false, false]);
+  assert.equal((await host(3).request('POST', '/trip', { action: 'list', trip_id: 10, page: true })).status, 403);
   assert.equal((await readOnlyMember.request('POST', '/trip-note', { ...input, title: 'Forbidden' })).status, 403);
 });
 

@@ -6,6 +6,7 @@ import { isPdf, pdfView } from './pdf';
 import {
   escapeHtml, isTrekTarget, mountTrekChips, trekCardHtml, trekChipHtml, trekGroupHtml, trekRef, type TrekObject
 } from './trek-objects';
+import { isShort, keepWords } from './words';
 import { imagePattern, linkPattern, wikilinkPattern } from '../shared/links.cjs';
 
 export type ImageSources = Record<string, string>;
@@ -252,27 +253,6 @@ function renderMarkdown(source: string, imageSources: ImageSources = {}, referen
 // A list or table takes one direction for all its items, so they share one alignment, as Apple's guidelines ask.
 const TEXT_BLOCKS = 'p:not(li > p), h1, h2, h3, h4, h5, h6, ul, ol, blockquote, table';
 
-// The room a table cell's text asks for, in ems (see the styles): null for a word, a date or a price, which stays on one line.
-// A longer text may wrap down to a width that still lets six such columns fit on a desktop, or to its longest word if that is of usual
-// length. A full-width letter is one em.
-const CELL_WORD_EMS = 9;
-const CELL_EMS = { least: 6, most: 7, word: 8 };
-function cellEms(cell: Element) {
-  const walker = cell.ownerDocument.createTreeWalker(cell, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
-  let line = 0; let longest = 0; let word = 0; let longestWord = 0;
-  while (walker.nextNode()) {
-    const { nodeValue } = walker.currentNode;
-    if (nodeValue === null) { if ((walker.currentNode as Element).matches('br, p, li')) line = word = 0; continue; }
-    for (const char of nodeValue.replace(/\s+/g, ' ')) {
-      const wide = char >= '\u2e80'; line += wide ? 1 : .55; word = wide || char === ' ' ? 0 : word + .6;
-      longest = Math.max(longest, line); longestWord = Math.max(longestWord, word);
-    }
-  }
-  if (longest <= CELL_WORD_EMS) return null;
-  const { least, most, word: longWord } = CELL_EMS;
-  return Math.ceil(Math.max(least, Math.min(longest / 6, most), Math.min(longestWord, longWord)));
-}
-
 // A picture shrinks to nothing in a narrow column, so its cell keeps room for it; an icon needs no more than its own width.
 function keepPictureRoom(cell: HTMLElement) {
   cell.querySelectorAll<HTMLImageElement>('img:not([class])').forEach((picture) => picture.addEventListener('load', () => {
@@ -307,9 +287,13 @@ export function renderMarkdownInto(element: HTMLElement, source: string, imageSo
   element.querySelectorAll('.fn-embed [data-unload]').forEach((button) => button.remove());
   mountTrekChips(element, references);
   element.querySelectorAll<HTMLElement>('td, th').forEach((cell) => {
-    const ems = cellEms(cell); if (ems) cell.style.setProperty('--fn-cell', `${ems}em`);
+    if (!isShort(cell.textContent!)) {
+      cell.classList.add('fn-long');
+      keepWords(cell);
+    }
     keepPictureRoom(cell);
   });
+  element.querySelectorAll<HTMLElement>('h1, h2, h3').forEach(keepWords);
   // A folding callout opens and closes from its title, by pointer or keyboard.
   element.querySelectorAll<HTMLElement>('[data-fold] > [data-callout-title]').forEach((title) => {
     const callout = title.parentElement!;

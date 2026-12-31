@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Icon } from './icons';
+import { useEffect, useRef, useState } from 'react';
+import { Icon, IconButton } from './icons';
 import { noteGlyph } from './finder';
 import type { Translate } from './i18n';
 
@@ -26,6 +26,7 @@ export function LibraryPicker({ findNotes, onAdd, onClose, t }: {
   const [result, setResult] = useState<(AddResult & { titles: Map<string, string> }) | null>(null);
   const [busy, setBusy] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const field = useRef<HTMLInputElement>(null);
   const needle = query.trim();
   const added = result?.added.length ?? 0;
   useEffect(() => {
@@ -52,9 +53,11 @@ export function LibraryPicker({ findNotes, onAdd, onClose, t }: {
   return <form className="fn-library-picker" onSubmit={(event) => { event.preventDefault(); void add(); }}>
     <div className="fn-search fn-finder-search">
       <Icon name="search" />
-      <input className="trek-input" type="search" dir="auto" maxLength={120} value={query} aria-label={t('Search all notes', '搜索全部笔记')}
-        placeholder={t('Search all notes', '搜索全部笔记')} onChange={(event) => setQuery(event.target.value)}
+      <input ref={field} className="trek-input" type="search" dir="auto" maxLength={120} value={query}
+        aria-label={t('Search all notes', '搜索全部笔记')} placeholder={t('Search all notes', '搜索全部笔记')} onChange={(event) => setQuery(event.target.value)}
         onKeyDown={(event) => { if (event.key === 'Enter') event.preventDefault(); }} />
+      {query && <IconButton label={t('Clear Search', '清除搜索')} icon="close" className="fn-search-clear"
+        onClick={() => { setQuery(''); field.current?.focus(); }} />}
     </div>
     <p className="fn-field-hint">{found?.has_more ? t('Showing the first {count}. Search to narrow them down.',
       '只显示前 {count} 篇，可以搜索来缩小范围。', { count: found.notes.length })

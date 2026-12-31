@@ -846,7 +846,7 @@ async function assets(ctx, userId, input) {
 // On a trip page neither answer rests on the companion's `actor_id`: TREK itself decides whether the person signed in may open
 // the trip (reading) or edit it (`requireTripEdit`, fetching), and a fetch carries nothing from any note.
 async function linkPreviews(ctx, userId, input, trip = null) {
-  if (!Array.isArray(input.urls) || !input.urls.length || input.urls.length > (input.fetch ? 1 : assetBatch)) {
+  if (!Array.isArray(input.urls) || !input.urls.length || input.urls.length > (input.fetch ? 1 : referenceBatch)) {
     fail(400, 'Invalid value: {field}.', { field: 'link' });
   }
   const urls = input.urls.map((url) => text(url, 2048, 'link'));
@@ -861,7 +861,7 @@ async function linkPreviews(ctx, userId, input, trip = null) {
     : await readable(ctx, userId, input.note_id);
   if (!note) fail(404, 'Linked note not found.');
   const shown = new Set(styledLinks(note.content));
-  return { previews: await previews.read(ctx, urls.filter((url) => shown.has(url))) };
+  return previews.read(ctx, urls.filter((url) => shown.has(url)));
 }
 
 // `keptBytes` counts the copies a snapshot already holds, so an edit cannot grow it past the same cap. A trip's own files are
@@ -1286,6 +1286,18 @@ async function commentAction(input, ctx, trip, actorId) {
   return tripComments(ctx, trip, noteId);
 }
 
+// What a trip's page shows around its notes, for one answer to carry: TREK caps how often a plugin may call it. A part that cannot be
+// read is left out, for the page to ask for by itself, and holds back none of the others.
+async function tripPage(ctx, trip, notes, whoAsks) {
+  const unread = (error) => (problemOf(error)?.status === 403 ? false : undefined);
+  const canEdit = await requireTripEdit(ctx, trip.id).then(() => true, unread);
+  const part = async (read) => { try { return await read(); } catch (error) { unread(error); return undefined; } };
+  const [folders, days, deleted] = await Promise.all([part(() => tripFolderList(ctx, trip.id)),
+    part(() => (notes.some((note) => note.day_id) ? ctx.trips.getDays(trip.id) : [])),
+    part(() => (canEdit ? tripDeletedAction(ctx, trip, whoAsks, { action: 'deleted' }) : canEdit === false ? [] : undefined))]);
+  return { folders, days, deleted, can_edit: canEdit };
+}
+
 async function tripAction(raw, ctx, authenticatedUserId = null) {
   // A large body from a trip page comes in parts too; the companion's stamp of who sent it always wins over the parts' own.
   const sender = authenticatedUserId ?? raw.actor_id;
@@ -1330,6 +1342,7 @@ async function tripAction(raw, ctx, authenticatedUserId = null) {
   }
   if (input.action === 'list') {
     const listed = await tripNotes(ctx, trip, sender ? (await whoAsks()).reader : undefined);
+    if (input.page === true) Object.assign(listed, await tripPage(ctx, trip, listed.notes, whoAsks));
     const search = text(input.q || '', 120, 'search');
     if (!search) return listed;
     // On a trip page search covers the notes shared with it, best matches first; ones the reader cannot open never match.

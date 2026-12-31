@@ -1,3 +1,6 @@
+/* Two solid colours are mixed in oklab: oklch goes round the hue circle between them and turns amber on a bluish grey pink.
+   Only a tag's words keep oklch, as the colours people know their tags by come from it. */
+
 html,
 body.trek-ui {
   min-height: 100%;
@@ -166,6 +169,8 @@ input[dir="auto"] { text-align: left; }
 .fn-search { display: flex; align-items: center; gap: 8px; }
 .fn-search > .fn-icon { margin-inline: 5px; color: var(--text-tertiary, var(--text-secondary)); }
 .fn-search input { min-width: 0; flex: 1; }
+/* Chromium and WebKit draw their own clear button in a search field, beside the page's. */
+.fn-search input::-webkit-search-cancel-button { display: none; }
 /* Press feedback lands on pointer-down. */
 .fn-scope-tab:active:not([aria-selected="true"]) { color: var(--text-primary); }
 .fn-note-list { list-style: none; margin: 14px 0; padding: 0; display: grid; gap: 5px; }
@@ -198,7 +203,7 @@ input[dir="auto"] { text-align: left; }
 /* A folder that caught a dropped item springs its glyph once, the one overshoot in the interface. */
 .fn-finder-item.is-landed > .fn-finder-row > :first-child { animation: fn-landed-icon 300ms cubic-bezier(.34, 1.56, .64, 1); }
 .fn-folder-title { display: grid; gap: 4px; min-width: 0; }
-.fn-folder-title > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.fn-folder-title > span:last-child { min-width: 0; }
 .fn-folder-title > span.fn-eyebrow:first-child { font-size: 12px; font-weight: 500; line-height: 1.3; }
 .fn-person-empty { padding: 7px; font-size: 12px; }
 .fn-unread { margin: 0; font-size: 13px; }
@@ -228,7 +233,7 @@ input[dir="auto"] { text-align: left; }
 .fn-modal-body { min-height: 0; margin-block: 0 10px; margin-inline: 0 4px; padding-block: 1px 12px; padding-inline: 22px 18px;
   overflow-y: auto; overscroll-behavior: contain;
   scrollbar-width: thin; scrollbar-color: color-mix(in oklch, var(--text-primary) 24%, transparent) transparent; }
-.fn-modal-header h2 { margin: 0; font-size: 21px; line-height: 1.2; }
+.fn-modal-header h2 { min-width: 0; margin: 0; font-size: 21px; line-height: 1.2; text-wrap: pretty; }
 .fn-modal-close { display: grid; place-items: center; width: 34px; height: 34px; flex: 0 0 auto; padding: 0; border: 0;
   border-radius: 9px; color: var(--text-secondary); background: transparent; cursor: pointer; }
 @media (hover: hover) { .fn-modal-close:hover { color: var(--text-primary); background: var(--bg-hover); } }
@@ -260,9 +265,9 @@ input[dir="auto"] { text-align: left; }
 [data-theme="dark"] .fn-modal-backdrop { background: color-mix(in oklch, #000 48%, transparent);
   backdrop-filter: blur(8px) saturate(115%); }
 [data-theme="dark"] .fn-modal { border-color: color-mix(in oklch, var(--border-primary) 78%, transparent);
-  background: color-mix(in oklch, var(--bg-secondary) 96%, var(--bg-primary));
+  background: color-mix(in oklab, var(--bg-secondary) 96%, var(--bg-primary));
   box-shadow: 0 0 28px color-mix(in oklch, #000 18%, transparent), 0 24px 70px color-mix(in oklch, #000 48%, transparent); }
-[data-theme="dark"] .fn-modal .fn-collaborator-list { background: color-mix(in oklch, var(--bg-input) 92%, var(--bg-primary)); }
+[data-theme="dark"] .fn-modal .fn-collaborator-list { background: color-mix(in oklab, var(--bg-input) 92%, var(--bg-primary)); }
 .fn-note-actions { display: flex; flex: 0 0 auto; gap: 6px; }
 .fn-comment-toggle { position: relative; }
 :is(.fn-comment-toggle, .fn-outline-toggle)[aria-pressed="true"] { color: var(--text-primary); background: var(--bg-selected); }
@@ -315,7 +320,7 @@ input[dir="auto"] { text-align: left; }
 .fn-comment-composer .trek-textarea { min-height: 64px; }
 .fn-comment-composer-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .fn-comment-quote { display: grid; gap: 4px; margin: 0; padding-block: 2px; padding-inline: 10px 0;
-  border-inline-start: 3px solid color-mix(in oklch, var(--warning) 60%, var(--border-primary)); color: var(--text-secondary);
+  border-inline-start: 3px solid color-mix(in oklab, var(--warning) 60%, var(--border-primary)); color: var(--text-secondary);
   font-size: 12px; line-height: 1.5; }
 .fn-comment-quote > span { display: -webkit-box; overflow: hidden; overflow-wrap: anywhere; -webkit-box-orient: vertical;
   -webkit-line-clamp: 3; }
@@ -323,8 +328,8 @@ input[dir="auto"] { text-align: left; }
 .fn-comment-threads, .fn-comment-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
 .fn-comment-thread { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border-primary); border-radius: 12px;
   background: var(--bg-secondary); cursor: pointer; transition: border-color 150ms ease; }
-@media (hover: hover) { .fn-comment-thread:hover { border-color: color-mix(in oklch, var(--accent) 30%, var(--border-primary)); } }
-.fn-comment-thread.is-active { border-color: color-mix(in oklch, var(--warning) 65%, var(--border-primary)); }
+@media (hover: hover) { .fn-comment-thread:hover { border-color: color-mix(in oklab, var(--accent) 30%, var(--border-primary)); } }
+.fn-comment-thread.is-active { border-color: color-mix(in oklab, var(--warning) 65%, var(--border-primary)); }
 .fn-comment-thread.is-resolved .fn-comment-list { opacity: .78; }
 .fn-comment-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; font-size: 12px; }
 .fn-avatar { display: inline-grid; flex: 0 0 auto; place-items: center; overflow: hidden; box-sizing: border-box; width: 26px; height: 26px;
@@ -356,7 +361,7 @@ input[dir="auto"] { text-align: left; }
 .fn-comment-reply-field { box-sizing: border-box; width: 100%; min-height: 34px; padding: 7px 10px; border: 1px solid var(--border-primary);
   border-radius: 9px; color: var(--text-muted); background: var(--bg-input); font: inherit; font-size: 13px; text-align: start;
   cursor: text; transition: border-color 150ms ease; }
-@media (hover: hover) { .fn-comment-reply-field:hover { border-color: color-mix(in oklch, var(--accent) 30%, var(--border-primary)); } }
+@media (hover: hover) { .fn-comment-reply-field:hover { border-color: color-mix(in oklab, var(--accent) 30%, var(--border-primary)); } }
 .fn-text-button { padding: 0; border: 0; color: var(--text-secondary); background: none; font: inherit; font-size: 12px; cursor: pointer; }
 .fn-text-button:focus-visible { color: var(--text-primary); text-decoration: underline; }
 @media (hover: hover) { .fn-text-button:hover { color: var(--text-primary); text-decoration: underline; } }
@@ -364,15 +369,15 @@ input[dir="auto"] { text-align: left; }
 .fn-comment-empty { display: grid; gap: 2px; margin: 0; font-size: 13px; line-height: 1.5; }
 /* Wrapped text never ends on a lone word or character, in any language. */
 .fn-shell :is(p, small, li, blockquote, label, .trek-muted) { text-wrap: pretty; }
-.fn-note-mode { border-color: color-mix(in oklch, var(--accent) 35%, var(--border-primary)); color: var(--accent); font-weight: 600; }
+.fn-note-mode { border-color: color-mix(in oklab, var(--accent) 35%, var(--border-primary)); color: var(--accent); font-weight: 600; }
 .fn-trip-create-context { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 12px; padding: 12px 14px;
-  border: 1px solid color-mix(in oklch, var(--accent) 34%, var(--border-primary)); border-radius: 12px; background: var(--accent-subtle); }
+  border: 1px solid color-mix(in oklab, var(--accent) 34%, var(--border-primary)); border-radius: 12px; background: var(--accent-subtle); }
 .fn-trip-create-context strong { min-width: 0; }
 .fn-trip-create-context > span { text-align: end; }
 .fn-trip-create-context p { grid-column: 1 / -1; margin: 0; font-size: 12px; line-height: 1.5; }
 /* In sight wherever in a long note its writer is, above the word count that sticks there too. */
 .fn-draft-unkept { position: sticky; z-index: 5; bottom: calc(48px + var(--fn-chrome-bottom)); margin: 0; padding: 10px 14px;
-  border-radius: 12px; font-size: 13px; background: color-mix(in oklch, var(--warning) 14%, var(--bg-card)); }
+  border-radius: 12px; font-size: 13px; background: color-mix(in oklab, var(--warning) 14%, var(--bg-card)); }
 @keyframes fn-content-in { from { opacity: .45; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes fn-content-in-forward { from { opacity: .45; transform: translateX(10px); } to { opacity: 1; transform: translateX(0); } }
 @keyframes fn-content-in-backward { from { opacity: .45; transform: translateX(-10px); } to { opacity: 1; transform: translateX(0); } }
@@ -402,6 +407,9 @@ input[dir="auto"] { text-align: left; }
 .fn-md-h1 { padding-block: .45em .2em !important; font-size: var(--fn-h1); }
 .fn-md-h2 { padding-block: .4em .15em !important; font-size: var(--fn-h2); }
 .fn-md-h3 { padding-block: .3em .1em !important; font-size: var(--fn-h3); }
+/* The sizes a browser gives them, which the page keeps. */
+.fn-md-h5 { font-size: .83em; }
+.fn-md-h6 { font-size: .67em; }
 .fn-md-mark, .fn-md-url { color: var(--text-secondary); opacity: .62; font-weight: 400; }
 .fn-md-strong { font-weight: 700; }
 .fn-md-em { font-style: italic; }
@@ -425,7 +433,7 @@ input[dir="auto"] { text-align: left; }
   font: 600 10px/2.2 var(--font-system, sans-serif); letter-spacing: .04em; pointer-events: none; }
 .fn-md-html-tag { color: var(--info, var(--accent)); }
 .fn-md-html-attribute { color: var(--text-secondary); }
-.fn-md-html-value { color: color-mix(in oklch, var(--success, var(--accent)) 72%, var(--text-primary)); }
+.fn-md-html-value { color: color-mix(in oklab, var(--success, var(--accent)) 72%, var(--text-primary)); }
 .fn-md-code-info { color: var(--text-secondary); font-size: 12px; }
 .fn-md-bullet { display: inline-block; width: 1.1em; color: var(--accent); font-weight: 700; }
 .fn-md-list-number { color: var(--accent); font-variant-numeric: tabular-nums; }
@@ -493,6 +501,7 @@ stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'
 .fn-md-table { display: flex; padding-block: 6px; cursor: text; }
 /* A wide table scrolls here; were its width counted, it would widen the whole editor on a phone. An embed and a callout do the same. */
 .fn-md-table > div { flex: 1; contain: inline-size; min-width: 0; overflow-x: auto; white-space: normal; }
+.fn-md-table > div > table { margin: 0; }
 .fn-md-table-lead { flex: none; white-space: pre; }
 .fn-props { display: grid; gap: 2px; margin: 14px 0 4px; padding: 6px 0; border-block: 1px solid var(--border-primary); }
 .fn-prop-row { display: grid; grid-template-columns: minmax(110px, 180px) minmax(0, 1fr); gap: 12px; align-items: start; padding: 6px 2px; }
@@ -589,7 +598,7 @@ stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'
   box-shadow: 0 0 0 1px color-mix(in oklch, var(--text-primary) 8%, transparent),
     0 0 26px 4px color-mix(in oklch, var(--accent) 20%, transparent); }
 @media (prefers-reduced-motion: reduce) { .fn-toast { translate: -50% 0; } }
-.fn-collab-failure { padding: 14px 16px; border: 1px solid color-mix(in oklch, oklch(.62 .19 30) 45%, var(--border-primary));
+.fn-collab-failure { padding: 14px 16px; border: 1px solid color-mix(in oklab, oklch(.62 .19 30) 45%, var(--border-primary));
   border-radius: 12px; background: color-mix(in oklch, oklch(.62 .19 30) 8%, transparent); }
 .fn-collab-failure p { margin: 0 0 8px; }
 .fn-collab-text { gap: 6px; margin-bottom: 12px; font-size: 13px; }
@@ -646,6 +655,10 @@ img.fn-note-icon--large { width: 48px; height: 48px; border-radius: 9px; }
 .fn-rendered img { display: block; max-width: 100%; height: auto; margin: 8px 0;
   border-radius: 9px; }
 .fn-rendered :is(h1, h2, h3) { line-height: 1.3; text-wrap: balance; }
+/* Titles, wherever they show, end their lines at the places marked in them (see words.tsx). */
+:is(.fn-rendered, .fn-preview, .fn-detail-header, .fn-modal-header, .fn-confirm) :is(h1, h2, h3), .fn-history-title {
+  word-break: keep-all; overflow-wrap: anywhere; }
+.fn-phrase { white-space: nowrap; }
 .fn-rendered h1 { font-size: var(--fn-h1); }
 .fn-rendered h2 { font-size: var(--fn-h2); }
 /* Pictures in a note carry a hairline of pure black (white in the dark theme) at 10%, so a light photo keeps its edge on the page. */
@@ -657,16 +670,15 @@ img.fn-note-icon--large { width: 48px; height: 48px; border-radius: 9px; }
 .fn-rendered blockquote { margin-inline: 0; padding: 10px 14px; border: 1px solid var(--border-primary);
   border-radius: 9px; background: var(--bg-secondary); color: var(--text-secondary); }
 .fn-rendered a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
-.fn-rendered table { display: block; overflow-x: auto; border-collapse: collapse; }
+.fn-rendered table { display: block; margin: 1em 0; overflow-x: auto; border-collapse: collapse; }
 .fn-rendered :is(th, td) { border: 1px solid var(--border-primary); padding: 8px; }
-/* Left to itself a column shrinks to a single letter, which is where the browser may break Chinese. So a word, a date or a price stays
-   on one line, a longer text and a picture keep the room they asked for when drawn, and past that the table scrolls. */
-.fn-rendered :is(th, td) { min-width: calc(max(var(--fn-cell, 0px), min(var(--fn-picture, 0px), 6em)) + 20px); white-space: nowrap; }
-.fn-rendered :is(th, td)[style*="--fn-cell"] { white-space: normal; }
+/* A word, a date or a price stays on one line. A longer text ends its lines between words, in a column no narrower than the longest of
+   them, a picture keeps some room, and past that the table scrolls. */
+.fn-rendered :is(th, td) { min-width: calc(min(var(--fn-picture, 0px), 6em) + 20px); white-space: nowrap; }
+.fn-rendered :is(th, td).fn-long { white-space: normal; word-break: keep-all; overflow-wrap: break-word; }
 .fn-backlinks { margin-top: 28px; padding-top: 14px; border-top: 1px solid var(--border-primary); }
-/* Scoped under its section so the workspace's own h3 size never outranks it. */
-.fn-backlinks > .fn-backlinks-title, .fn-mentions > .fn-backlinks-title { display: flex; align-items: center; gap: 8px; margin: 0 0 6px;
-  color: var(--text-muted); font-size: 12px; font-weight: 600; letter-spacing: .02em; }
+.fn-backlinks-title { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; color: var(--text-muted);
+  font-size: 12px; font-weight: 600; letter-spacing: .02em; }
 .fn-backlinks-count { min-width: 18px; padding: 0 6px; border-radius: 999px; background: var(--bg-tertiary); color: var(--text-secondary);
   font-size: 11px; line-height: 18px; text-align: center; font-variant-numeric: tabular-nums; }
 .fn-backlinks-list { display: grid; gap: 2px; margin: 0 -10px; padding: 0; list-style: none; }
@@ -701,7 +713,6 @@ img.fn-note-icon--large { width: 48px; height: 48px; border-radius: 9px; }
 img.fn-note-icon--inline { width: 18px; height: 18px; border-radius: 4px; }
 .fn-action-form { margin-top: 12px; padding: 16px; border: 1px solid var(--border-primary); border-radius: 12px;
   background: var(--bg-secondary); }
-.fn-workspace h3 { margin: 0; font-size: 14px; }
 .fn-detail-header + .trek-cluster { margin-top: 12px; }
 .fn-detail-header + .trek-cluster .trek-chip { font-size: 11px; }
 .fn-collaborators { margin-top: 18px; padding: 14px; border: 1px solid var(--border-primary); border-radius: 12px;
@@ -723,8 +734,8 @@ img.fn-note-icon--inline { width: 18px; height: 18px; border-radius: 4px; }
 .fn-native-select:has(.trek-select:disabled) .fn-icon { opacity: .5; }
 .fn-field-hint { margin: -6px 0 2px; color: var(--text-muted); font-size: 12px; line-height: 1.45; }
 .fn-link-gap { display: flex; align-items: flex-start; gap: 8px; margin-top: 10px; padding-block: 12px; padding-inline: 14px 8px;
-  border: 1px solid color-mix(in oklch, var(--warning) 28%, var(--border-primary)); border-radius: 12px;
-  background: color-mix(in oklch, var(--warning) 7%, var(--bg-secondary)); animation: fn-modal-in 220ms var(--trek-ease-quint); }
+  border: 1px solid color-mix(in oklab, var(--warning) 28%, var(--border-primary)); border-radius: 12px;
+  background: color-mix(in oklab, var(--warning) 7%, var(--bg-secondary)); animation: fn-modal-in 220ms var(--trek-ease-quint); }
 .fn-link-gap-body { display: grid; flex: 1; gap: 4px; min-width: 0; font-size: 13px; }
 .fn-link-gap-body p { margin: 0; color: var(--text-secondary); font-size: 12px; overflow-wrap: anywhere; }
 .fn-link-gap-body .trek-cluster { margin-top: 6px; }
@@ -936,7 +947,7 @@ span.fn-finder-crumb { cursor: default; }
 /* A note previewed in a wide window keeps a reading measure rather than running the width of the column. */
 .fn-preview { display: grid; gap: 10px; align-content: start; justify-items: start; max-width: calc(680px + var(--fn-wide) * 160);
   animation: fn-content-in 200ms var(--trek-ease-quint); }
-.fn-preview h2 { margin: 0; font-size: calc(21px + var(--fn-wide) * 4); line-height: 1.25; text-wrap: balance; }
+.fn-preview > h2 { margin: 0; font-size: calc(21px + var(--fn-wide) * 4); line-height: 1.25; text-wrap: balance; }
 .fn-preview-meta { margin: 0; font-size: calc(12px + var(--fn-wide) * 1.5); }
 .fn-preview-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .fn-preview-actions .trek-btn { display: inline-flex; align-items: center; gap: 6px; }
@@ -1077,7 +1088,7 @@ span.fn-finder-crumb { cursor: default; }
 .fn-writer .fn-prop-editor .trek-input { border-color: transparent; background: transparent; box-shadow: none; }
 @media (hover: hover) { .fn-writer .fn-prop-editor .trek-input:hover { background: var(--bg-hover); } }
 .fn-writer .fn-prop-editor .trek-input:focus { border-color: var(--border-primary); background: var(--bg-input); }
-.fn-prop-section > .fn-prop-section-heading { margin: 4px 0 6px; font-size: 14px; }
+.fn-prop-section-heading { margin: 4px 0 6px; font-size: 14px; }
 .fn-prop-section-heading button { position: relative; display: inline-flex; align-items: center; padding: 2px 0; border: 0;
   color: var(--text-primary); background: none; font: inherit; font-weight: 600; cursor: pointer; }
 /* The chevron sits in the margin and shows on hover; folded, it stays visible and points along the line. */
@@ -1392,7 +1403,7 @@ a.fn-trek-main:active { background: var(--bg-selected); }
 .fn-trek-name { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
 .fn-trek-facts { color: var(--text-secondary); font-size: 12px; }
 .fn-trek-status { flex: none; align-self: flex-start; padding: 2px 8px; border-radius: 999px;
-  background: color-mix(in oklch, var(--warning) 14%, transparent); color: color-mix(in oklch, var(--warning) 70%, var(--text-primary));
+  background: color-mix(in oklch, var(--warning) 14%, transparent); color: color-mix(in oklab, var(--warning) 70%, var(--text-primary));
   font-size: 11px; font-weight: 600; white-space: nowrap; }
 .fn-trek-foot { display: flex; align-items: center; gap: 6px; margin-top: 8px; padding-inline-start: 46px; color: var(--text-muted);
   font-size: 12px; }
@@ -1587,7 +1598,7 @@ M12 15.8v.1'/%3E%3C/svg%3E"); }
    on dark; a window over a scrim is already set apart. */
 [data-theme="dark"] :is(.fn-folder-menu, .fn-editor-menu, .fn-icon-picker-panel, .fn-new-folder-popover,
   .fn-trek-pop:not(.fn-trek-pop--sheet), .fn-outline-popover, .fn-context-menu.fn-menu-sheet) {
-  background: color-mix(in oklch, var(--bg-primary), var(--text-primary) 6%); }
+  background: color-mix(in oklab, var(--bg-primary), var(--text-primary) 6%); }
 /* The sheets' scrims dim as a window's does: in the dark theme --text-primary is light and would grey the page instead. */
 [data-theme="dark"] :is(.fn-note-browser-scrim, .fn-comment-scrim, .fn-menu-sheet-scrim, .fn-outline-scrim, .fn-trek-scrim) {
   background: color-mix(in oklch, #000 48%, transparent); }

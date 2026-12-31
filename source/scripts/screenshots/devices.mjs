@@ -6,9 +6,15 @@ import { MAC } from './lib.mjs';
 // The laptop's screen is drawn in points, the menu bar and Safari's toolbar above the page, and scaled down whole.
 const MENU_BAR = 37; const TOOLBAR = 52;
 const SCREEN = { width: MAC.width, height: MAC.height + MENU_BAR + TOOLBAR };
+// The day of the shoot, so the menu bar agrees with the dates on the page: "Fri Jan 1", 1月1日 周五.
+const day = (locale) => {
+  const part = (options) => new Date().toLocaleDateString(locale, options);
+  const date = part({ month: 'short', day: 'numeric' }); const weekday = part({ weekday: 'short' });
+  return locale === 'en-US' ? `${weekday} ${date}` : `${date} ${weekday}`;
+};
 const MENU = {
-  en: { app: 'Safari', items: ['File', 'Edit', 'View', 'History', 'Bookmarks', 'Window', 'Help'], clock: 'Thu Nov 12 9:41 AM' },
-  zh: { app: 'Safari浏览器', items: ['文件', '编辑', '显示', '历史记录', '书签', '窗口', '帮助'], clock: '11月12日 周四 09:41' },
+  en: { app: 'Safari', items: ['File', 'Edit', 'View', 'History', 'Bookmarks', 'Window', 'Help'], clock: `${day('en-US')} 9:41 AM` },
+  zh: { app: 'Safari浏览器', items: ['文件', '编辑', '显示', '历史记录', '书签', '窗口', '帮助'], clock: `${day('zh-CN')} 09:41` },
 };
 const icon = (paths, size) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor"
   stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${paths}</svg>`;
