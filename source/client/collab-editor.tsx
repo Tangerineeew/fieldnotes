@@ -80,13 +80,17 @@ export function CollabEditor({ noteId, locale, invoke, t, renderEditor, sessionR
     if (previous.current === 'saving' && status === 'synced') onSaved();
     previous.current = status;
   }, [status]);
-  const trouble = status === 'offline' ? t('Offline — retrying…', '离线，正在重试…') : status === 'failed' ? t('Not saved', '未保存') : '';
+  const trouble = status === 'offline' ? t('Offline — retrying…', '离线，正在重试…')
+    : status === 'busy' ? t('Fieldnotes is busy — retrying…', 'Fieldnotes 正忙，正在重试…')
+    : status === 'failed' ? t('Not saved', '未保存') : '';
   useEffect(() => { onTrouble(trouble); }, [trouble]);
   useEffect(() => () => onTrouble(''), []);
   if (failure) {
     return <div className="fn-collab-failure" role="alert"><p>{t('Live editing stopped: ', '实时编辑已停止：')}{failure}</p>
       <p className="trek-muted">{t('Changes made after this point were not saved. Rejoin to continue from the latest version.',
         '此后的改动未能保存。重新加入会从最新版本继续。')}</p>
+      {session?.unsaved && <label className="trek-stack fn-collab-text">{t('Your text when it stopped, to copy', '停止时的正文，可以复制')}
+        <textarea className="trek-textarea" dir="auto" rows={8} readOnly value={session.content.toString()} /></label>}
       <div className="trek-cluster"><button type="button" className="trek-btn trek-btn--primary"
         onClick={() => setAttempt((count) => count + 1)}>{t('Rejoin', '重新加入')}</button>
         <button type="button" className="trek-btn trek-btn--ghost"

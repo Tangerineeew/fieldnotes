@@ -2,6 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <!-- TREK opens the hosts in the manifest to this page too. Only the server reads other websites, so the page gives that up. -->
+  <meta http-equiv="Content-Security-Policy" content="connect-src 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Fieldnotes</title>
   <!-- trek:ui -->

@@ -1,13 +1,17 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
-  HEADING_LINK, IMAGE_ERROR, embedSourcesInMarkdown, imageSourcesInMarkdown, isNoteId, referenceSourcesInMarkdown, renderMarkdownInto,
-  outlineOf, plainHeading, revealHeading, type ImageSources, type LinkText, type ReferenceLink, type ReferenceLinks
+  HEADING_LINK, IMAGE_BLOCKED, IMAGE_ERROR, embedSourcesInMarkdown, imageSourcesInMarkdown, isNoteId, referenceSourcesInMarkdown,
+  outlineOf, plainHeading, renderMarkdownInto, revealHeading, type ImageSources, type LinkText, type ReferenceLink, type ReferenceLinks
 } from './markdown';
 import { attachmentFiles, uploadAttachment } from './images';
 import { setPdfText } from './pdf';
+import { notAllowed, setBlockedText } from './blocked';
+import { previewKey, setLinkText, styledLinks, type LinkPreview } from './links';
 import { TREK_PREFIX, setTrekText, trekPath, trekSourcesInMarkdown, type TrekObject } from './trek-objects';
-import { assetBatch, maxContentChars, maxImageBytes, maxPdfBytes, maxTitleChars } from '../shared/limits.json';
+import {
+  assetBatch, maxContentChars, maxImageBytes, maxPdfBytes, maxTitleChars, referenceBatch, tripAddBatch
+} from '../shared/limits.json';
 import { createLiveEditor, type LinkTarget, type TripPdf } from './live-editor';
 import { CollabEditor, FloatingNotice, type Notice } from './collab-editor';
 import type { CollabSession } from './collab';
@@ -16,8 +20,10 @@ import type { Extension } from '@codemirror/state';
 import { PropertyList, PropertySection, type Property } from './properties';
 import { WritingStats } from './writing-stats';
 import { isolate, translate, type Translate } from './i18n';
-import { RequestError, whenIdle, withErrors, withParts, type Invoke } from './api';
-import { Avatar, CollaboratorEditor, personName, useCollaborators, type Collaborator, type Person } from './collaborators';
+import {
+  PAUSES, RequestError, answered, isBusy, patient, randomId, refusal, whenIdle, withErrors, withParts, type Envelope, type Invoke
+} from './api';
+import { Avatar, CollaboratorEditor, Unread, personName, useCollaborators, type Collaborator, type Person } from './collaborators';
 import { Icon, type IconName } from './icons';
 import { HistoryView, type Version } from './history';
 import { Outline, OutlinePanel } from './outline';
@@ -25,7 +31,8 @@ import { entriesOf, importNotes } from './importer';
 import { copyText, noteMarkdown } from './exporter';
 import { Palette, type PaletteCommand, type PaletteNote } from './palette';
 import { DeletedColumn, type DeletedNote } from './trash';
-import { ContextMenu, FinderColumns, FinderMini, FolderPicker, finderIndex, noteGlyph, type ContextMenuItem, type FinderTarget,
+import { LibraryPicker, type AddResult, type Addition, type LibraryNote } from './library-picker';
+import { ContextMenu, FinderColumns, FinderMini, FolderPicker, finderIndex, folderGlyph, noteGlyph, type ContextMenuItem, type FinderTarget,
   type MenuPoint
 } from './finder';
 import {
@@ -33,16 +40,21 @@ import {
 } from './comments';
 import { NARROW, isNarrow, isPhone, isRtl, prefersReducedMotion } from './media';
 import { store, stored } from './storage';
+import { draftStore } from './draft-store';
 import { useEdgeBack, useSheetDrag } from './sheet';
 import { moveInMenu, useDismiss } from './popover';
 import './fonts.css';
 import './style.css';
 
 type Context = {
-  tripId: string | null; locale: string; userId: number; viewport?: { surface: string | null; formFactor: 'phone' | 'desktop' }
+  tripId: string | null; locale: string; userId: number; user?: { isAdmin?: boolean } | null;
+  viewport?: { surface: string | null; formFactor: 'phone' | 'desktop' }
 };
 type RunOptions = { silent?: boolean; key?: string };
-type TripCreateIntent = { tripId: number; tripFolderId: string | null; title: string };
+type Action = { fn: () => Promise<unknown>; options: RunOptions; done: () => void };
+type TripWish = 'snapshot_convert' | 'deleted_recover';
+type TripCreateIntent = { tripId: number; tripFolderId: string | null; title: string; wants?: 'library' | TripWish;
+  note?: { id: string; title: string }; refused?: Envelope };
 type Note = {
   id: string; title: string; content: string; icon?: string | null; properties?: Property[]; version: number;
   created_at?: string; updated_at: string; owner_id?: number; visibility?: 'private' | 'public'; folder_id?: string | null;
@@ -72,6 +84,12 @@ type ConfirmOptions = { title: string; message?: string; confirmLabel: string; d
 type ConfirmRequest = ConfirmOptions & { resolve: (answer: boolean) => void; before: HTMLElement | null };
 // What is being dragged, and the folder it sits in now.
 type Drag = { kind: 'note' | 'folder'; id: string; from: string | null };
+// A new note not saved yet: the id it will be saved under, what was typed, and the trip it is written for.
+type DraftTrip = { id: number; folderId: string | null; title: string };
+type UnsavedNote = { id: string; draft: Draft; trip: DraftTrip | null };
+type SessionScope = { scope: 'plugin' | 'trip' };
+// Where the reader was: ids and how far down the page, never any text. The only text kept is an unsaved new note's (`drafts`).
+type Place = { folder: string | null; preview: string | null; note: string | null; y: number; at: number };
 interface Bridge {
   context: Context | null;
   onContext(cb: (ctx: Context) => void): () => void;
@@ -79,15 +97,20 @@ interface Bridge {
   navigate(path: string): void;
   openExternal(url: string): void;
   session?: {
-    get<T>(key: string): Promise<T | undefined>; set(key: string, value: unknown): Promise<void>; remove(key: string): Promise<void>
+    get<T>(key: string, options?: SessionScope): Promise<T | undefined>;
+    set(key: string, value: unknown, options?: SessionScope): Promise<void>; remove(key: string): Promise<void>
   };
 }
 declare global { interface Window { trek: Bridge } }
 const trek = window.trek;
+const drafts = draftStore<UnsavedNote>(trek.session);
 const COMMENT_POLL_MS = 30_000;
 const empty: Draft = { title: '', content: '', icon: null, properties: [], visibility: 'private', folder_id: null };
-const invoke = withErrors(withParts((path, options) => trek.invoke(path, options)), () => trek.context?.locale);
+const invoke = patient(withErrors(withParts(answered((path, options) => trek.invoke(path, options))), () => trek.context?.locale));
 const post = <T,>(path: string, body: unknown) => invoke<T>(path, { method: 'POST', body });
+const tripTab = (tripId: number) => `/trips/${tripId}?tab=plugin%3Afieldnotes-trip`;
+// Links anywhere on the page leave it the way the page itself does, which it sets while it is up (see `leave`).
+const page = { leave: (path: string) => trek.navigate(path) };
 const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
 const draftOf = (note: Note): Draft => ({
   title: note.title, content: note.content, icon: note.icon || null, properties: note.properties || [],
@@ -117,6 +140,7 @@ const referenceLink = (entry: ReferenceTarget): ReferenceLink | null => entry.un
 const mergeLinks = (current: ReferenceLinks, next: ReferenceLinks) => ({ ...current, ...Object.fromEntries(Object.entries(next)
   .map(([reference, link]) => [reference, link.unavailable || link.content !== undefined || current[reference]?.unavailable
     ? link : { ...link, content: current[reference]?.content }])) }) as ReferenceLinks;
+type Previews = { previews: Record<string, LinkPreview> };
 const linksOf = (entries: (ReferenceTarget | null)[]) => Object.fromEntries(entries.flatMap((entry) => {
   const link = entry && referenceLink(entry);
   return link ? [[entry.reference, link]] : [];
@@ -140,6 +164,11 @@ function storedSorting(): Sorting {
   } catch { /* a convenience; the default order serves */ }
   return { key: 'updated', order: 'desc' };
 }
+// State with its present value at hand: an action that waited its turn was made in an earlier render, and would read that one's.
+function useCurrent<T>(initial: T | (() => T)) {
+  const [value, setValue] = useState(initial); const current = useRef(value);
+  return [value, (next: T) => { current.current = next; setValue(() => next); }, current] as const;
+}
 // Mirrors the server-side note order, so a trip's notes, sorted here, list as the library's do.
 function sortItems<T extends { id: string; created_at?: string; updated_at?: string }>(
   items: T[], name: (item: T) => string, { key, order }: Sorting, collator: Intl.Collator
@@ -162,8 +191,14 @@ function privateFolders(folders: Folder[], notes: Note[]) {
   return folders.filter((folder) => kept.has(folder.id));
 }
 
-function App() {
+// A page starts over for another trip or account, so nothing it held for the last one is left on it.
+function Page() {
   const [context, setContext] = useState<Context | null>(trek.context);
+  useEffect(() => trek.onContext(setContext), []);
+  return <App key={`${context?.tripId} ${context?.userId}`} context={context} />;
+}
+
+function App({ context }: { context: Context | null }) {
   const owns = (item: Note) => Number(item.owner_id) === Number(context?.userId);
   const t: Translate = (en, zh, vars) => translate(en, context?.locale, zh, vars);
   const collator = useMemo(() => collatorFor(context?.locale), [context?.locale]);
@@ -177,11 +212,9 @@ function App() {
   const [newFolderIconTouched, setNewFolderIconTouched] = useState(false);
   const folderMembers = useCollaborators();
   const [note, setNote] = useState<Note | null>(null);
-  const [draft, setDraft] = useState<Draft>(empty);
+  const [draft, setDraft, draftNow] = useCurrent<Draft>(empty);
   const [editing, setEditing] = useState(false);
-  const [publicMode, setPublicMode] = useState(false);
-  // What is made in a library belongs to it: new notes and folders, and imports, take its visibility.
-  const scope = publicMode ? 'public' : 'private';
+  const [publicMode, setPublicMode, publicNow] = useCurrent(false);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   // A new question replaces one still open, which counts as cancelled, so nothing waits on an answer that cannot come.
   const confirm = (options: ConfirmOptions) => new Promise<boolean>((resolve) => setConfirmRequest((open) => {
@@ -213,16 +246,16 @@ function App() {
   const [pathMenu, setPathMenu] = useState<MenuPoint | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [landedKey, setLandedKey] = useState<string | null>(null);
-  const [sorting, setSorting] = useState<Sorting>(storedSorting);
+  const [sorting, setSorting, sortingNow] = useCurrent<Sorting>(storedSorting);
   const [imageSources, setImageSources] = useState<ImageSources>({});
   const [referenceLinks, setReferenceLinks] = useState<ReferenceLinks>({});
   const noteMembers = useCollaborators();
-  const [linkedTrips, setLinkedTrips] = useState<LinkedTrip[]>([]);
+  // Null for what could not be read, which the page says instead of showing none.
+  const [linkedTrips, setLinkedTrips] = useState<LinkedTrip[] | null>([]);
   const [busy, setBusy] = useState(false);
   const [suppressBusyStatus, setSuppressBusyStatus] = useState(false);
   // Until the first list arrives an empty list means "not loaded", not "nothing here".
   const [ready, setReady] = useState(false);
-  const lock = useRef(false);
   const uploadQueue = useRef(Promise.resolve());
   const requestedImages = useRef(new Set<string>());
   const hydrateTimer = useRef<number | undefined>(undefined);
@@ -230,7 +263,7 @@ function App() {
   const referenceTimer = useRef<number | undefined>(undefined);
   // The heading a followed link points at, revealed once the note it opens has rendered.
   const pendingHeading = useRef('');
-  const [backlinks, setBacklinks] = useState<Backlink[]>([]);
+  const [backlinks, setBacklinks] = useState<Backlink[] | null>([]);
   const [mentions, setMentions] = useState<Backlink[]>([]);
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [previewRead, setPreviewRead] = useState<Note | null>(null);
@@ -250,6 +283,8 @@ function App() {
   const importFolder = useRef<HTMLInputElement>(null);
   const historyDialog = useRef<HTMLElement>(null);
   const historyTrigger = useRef<HTMLElement>(null);
+  // Reads the images and links of the version on show in the history window again.
+  const reloadVersion = useRef(() => {});
   // On a trip page the side panels mirror the note browser across the note; without room for both, one gives way to the other.
   const toggleDrawer = (name: 'tree') => {
     const next = { ...drawers, [name]: !drawers[name] };
@@ -260,6 +295,9 @@ function App() {
   };
   const [linkGaps, setLinkGaps] = useState<LinkGap[]>([]);
   const [dismissedGaps, setDismissedGaps] = useState<string[]>([]);
+  // The trip that sent its reader here to choose notes from the library.
+  const [addingTo, setAddingTo] = useState<TripCreateIntent | null>(null);
+  const addingDialog = useRef<HTMLElement>(null);
   const [grantGap, setGrantGap] = useState<LinkGap | null>(null);
   const grantDialog = useRef<HTMLElement>(null);
   // A trip's live reference whose original the trip can no longer see.
@@ -275,29 +313,29 @@ function App() {
     all: t('Show All Pages', '查看全部页面'), close: t('Close', '关闭'), failed: t('This PDF could not be opened.', '无法打开这个 PDF。') });
   // A followed link runs like any other action, so a failure shows.
   const follow = (id: string, heading?: string) => void run(() => openReference(id, heading));
+  page.leave = (path) => void run(() => leave(path));
+  setLinkText(t);
   setTrekText(t, context?.locale, (href) => openHref(href, follow));
-  // PDFs of the trip whose snapshot is being edited, offered in the slash menu, and its places, bookings, days and stays.
+  // PDFs of the trip whose snapshot is being edited, offered in the slash menu, and the trip's items.
   const [tripPdfs, setTripPdfs] = useState<TripPdf[]>([]);
   const [tripObjects, setTripObjects] = useState<TrekObject[]>([]);
   const [error, setError] = useState('');
+  const couldNotCopy = t('Couldn’t copy. Select the text and copy it instead.', '无法复制，请选中文字后手动复制。');
   // Messages float at the bottom for a moment instead of taking a line of the page, so nothing shifts as they come and go.
   const [notice, setNotice] = useState<Notice | null>(null);
   const setStatus = (text: string, action?: Notice['action']) => { if (text) setNotice({ text, at: Date.now(), action }); };
   // What goes to Recently deleted can come straight back, so it asks nothing first and offers Undo instead, as the Finder does.
-  const undoable = (recover: () => Promise<unknown>) => ({ label: t('Undo', '撤销'), run: () => void run(async () => {
-    // Recently Deleted reloads whether or not it is open, since its row at the foot of the column shows only while it holds a note.
-    await recover(); await load(); await loadDeleted(); setStatus(t('Note recovered.', '笔记已恢复。'));
-  }) });
   const [slow, setSlow] = useState(false);
   const [collabTrouble, setCollabTrouble] = useState('');
   const collab = useRef<CollabSession | null>(null);
-  const [query, setQuery] = useState('');
+  const [query, setQuery, queryNow] = useCurrent('');
   // Each swap of the column view slides the new content in; a counter, so the same direction twice still moves.
   const [contentMotion, setContentMotion] = useState<{ way: 'forward' | 'backward'; at: number } | null>(null);
   const slideContent = (way: 'forward' | 'backward') => setContentMotion((last) => ({ way, at: (last?.at ?? 0) + 1 }));
   const finderCard = useRef<HTMLElement>(null);
   // The library being switched to: its tab is chosen at the tap, while its notes are still on their way.
-  const [scopeTarget, setScopeTarget] = useState<boolean | null>(null);
+  const [scopeTarget, setScopeTarget, scopeWanted] = useCurrent<boolean | null>(null);
+  const showsPublic = scopeTarget ?? publicMode;
   const [trips, setTrips] = useState<Trip[]>([]);
   const [target, setTarget] = useState('');
   const [days, setDays] = useState<Day[]>([]);
@@ -334,13 +372,38 @@ function App() {
   const quoteRanges = useRef(new Map<string, Range>());
   const [tripTitle, setTripTitle] = useState('');
   const [canEditTrip, setCanEditTrip] = useState(false);
-  const [createTripId, setCreateTripId] = useState<number | null>(null);
-  const [createTripFolderId, setCreateTripFolderId] = useState<string | null>(null);
-  const [createTripTitle, setCreateTripTitle] = useState('');
+  setBlockedText({ t, admin: Boolean(context?.user?.isAdmin),
+    edit: Boolean(tripId ? canEditTrip && note?.mode === 'snapshot' : note?.can_edit),
+    allow: async (host) => {
+      if (!await confirm({ title: notAllowed(t, host), confirmLabel: t('Copy and Open', '复制并打开'),
+        message: t('Copies {site} and opens Admin → Plugins, to add it to Fieldnotes’ allowed hosts.',
+          '复制 {site} 并打开“管理后台 → 插件”，把它加到 Fieldnotes 允许的主机里。', { site: host }) })) return;
+      if (await copyText(host)) await page.leave('/admin?tab=plugins'); else setError(couldNotCopy);
+    },
+    // Asks again for what the notice stands in: an earlier version, the open note as it reads now, or the note previewed.
+    retry: (address, picture, notice) => void run(async () => {
+      if (!picture) await fetchPreview(address);
+      if (notice.closest('.fn-history')) { reloadVersion.current(); return; }
+      const shown = note ? { ...note, content: collab.current?.content.toString() ?? note.content } : previewed;
+      if (picture && shown) { hydrateImages(shown, tripId); await hydrateReferences(shown, tripId); }
+    }) });
+  const [draftTrip, setDraftTrip] = useState<DraftTrip | null>(null);
+  const createTrip = editing && !note ? draftTrip : null;
   const titleInput = useRef<HTMLInputElement>(null);
-  // Notes and snapshots save as they are typed; only a new note's form holds unsaved text, and it is born in the open folder, so only
-  // what was typed counts as a change.
-  const dirty = editing && !note && JSON.stringify({ ...draft, folder_id: empty.folder_id }) !== JSON.stringify(empty);
+  const draftId = useRef('');
+  // Notes and snapshots save as they are typed; only a new note's form holds unsaved text, and it is born in the open library and
+  // folder, so only what was typed counts as a change.
+  const untouched = { ...empty, visibility: draft.visibility, folder_id: draft.folder_id };
+  const dirty = editing && !note && JSON.stringify(draft) !== JSON.stringify(untouched);
+  // TREK keeps that text for the tab, for this account only, until the note is saved or discarded; a note already saved leaves none.
+  const [unkept, setUnkept] = useState(false);
+  async function keepDraft(unsaved: UnsavedNote | null) {
+    const kept = await drafts.keep(unsaved);
+    if (kept !== undefined) setUnkept(!kept);
+  }
+  useEffect(() => {
+    if (editing && !note) void keepDraft(dirty ? { id: draftId.current, draft, trip: draftTrip } : null);
+  }, [editing, note, draft, draftTrip]);
   const latestRequest = useRef(0);
   const permissionModal = useRef<HTMLElement>(null);
   const moveDialog = useRef<HTMLElement>(null);
@@ -360,7 +423,6 @@ function App() {
     return () => { alive = false; };
   }, [selectedFolderId, folders, tripId, note, editing, permissionFolderId]);
 
-  useEffect(() => trek.onContext(setContext), []);
   const surface = context?.viewport?.surface;
   const formFactor = context?.viewport?.formFactor;
   useEffect(() => {
@@ -410,45 +472,76 @@ function App() {
   // Others' comments arrive by polling while the note is on screen.
   useEffect(() => {
     if (!tripId || !note || note.unavailable) return;
+    let alive = true;
     const timer = window.setInterval(() => {
-      if (document.visibilityState !== 'visible' || lock.current) return;
-      void post<Comment[]>('/trip', { action: 'comments', trip_id: tripId, note_id: note.id }).then(setComments).catch(() => {});
+      if (document.visibilityState !== 'visible' || actions.current.length) return;
+      void post<Comment[]>('/trip', { action: 'comments', trip_id: tripId, note_id: note.id })
+        .then((list) => { if (alive) setComments(list); }, () => {});
     }, COMMENT_POLL_MS);
-    return () => window.clearInterval(timer);
+    return () => { alive = false; window.clearInterval(timer); };
   }, [tripId, note?.id, note?.unavailable]);
 
-  // Actions run one at a time. A tap that comes while one is running is kept, the latest only, and runs next, so no tap is lost
-  // in the moment before anything shows it is working; `key` names an action, so a second tap on the same thing is not run twice.
-  const queued = useRef<{ fn: () => Promise<unknown>; options: RunOptions } | null>(null);
-  const running = useRef<string | undefined>(undefined);
+  // Actions run one at a time, in the order they were asked for, so no tap is lost while another is still running; the first is the
+  // one running. `key` names an action, so a second tap on the same thing is not run twice, and of those waiting that choose one of
+  // a kind (`library:…`, `preview:…`) the last choice alone is kept. Settles once the action has run or given way.
+  const actions = useRef<Action[]>([]);
   async function run(fn: () => Promise<unknown>, options: RunOptions = {}) {
-    if (lock.current) {
-      if (!options.key || options.key !== running.current) queued.current = { fn, options };
-      return;
+    const { key } = options; const kind = key?.match(/^.+?:/)?.[0];
+    actions.current = actions.current.filter((action, at) => {
+      const kept = !at || !kind || !action.options.key?.startsWith(kind);
+      if (!kept) action.done();
+      return kept;
+    });
+    if (key && actions.current.at(-1)?.options.key === key) return;
+    await new Promise<void>((done) => { if (actions.current.push({ fn, options, done }) === 1) void runAll(); });
+  }
+  async function runAll() {
+    setBusy(true); setError('');
+    while (actions.current.length) {
+      const { fn, options, done } = actions.current[0];
+      setSuppressBusyStatus(Boolean(options.silent));
+      try { await fn(); }
+      catch (error) { setError(messageOf(error)); }
+      actions.current.shift(); done();
     }
-    lock.current = true; running.current = options.key;
-    setBusy(true); setSuppressBusyStatus(Boolean(options.silent)); setError(''); setStatus('');
-    try { await fn(); }
-    catch (error) { setError(messageOf(error)); }
-    finally { lock.current = false; running.current = undefined; setBusy(false); setSuppressBusyStatus(false); }
-    const next = queued.current; queued.current = null;
-    if (next) await run(next.fn, next.options);
+    setBusy(false); setSuppressBusyStatus(false);
+  }
+  // Whether what was typed into a live note is stored, or its writer lets go of what could not be.
+  const typingSaved = async () => !collab.current || await collab.current.flush(PAUSES) || confirm({ danger: true,
+    title: t('Unsaved Changes', '未保存的修改'), confirmLabel: t('Discard', '放弃'),
+    message: t('The latest changes could not be saved. Leave without them?', '最近的修改没有保存成功。要放弃这些修改并离开吗？') });
+  // Every jump to another page of TREK goes through here, because it takes this page away at once: what was typed is stored first,
+  // and the page stays when that fails. `settled` is for a jump that follows a save or a choice to discard.
+  async function leave(path: string, { settled = false } = {}) {
+    let saved: string | undefined;
+    if (dirty && !settled) {
+      if (!await confirm({ title: t('Unsaved Changes', '未保存的修改'), confirmLabel: t('Save', '保存'),
+        message: t('Save this new note before leaving?', '离开前先保存这篇新笔记？') })) return;
+      saved = await save();
+    }
+    if (permissionDirty && !await confirm({ title: t('Unsaved Changes', '未保存的修改'), confirmLabel: t('Discard', '放弃'), danger: true,
+      message: t('Discard unsaved permission changes?', '放弃尚未保存的权限修改？') })) return;
+    await keepPlace(saved);
+    if (!await typingSaved()) return;
+    void collab.current?.leave(); trek.navigate(path);
   }
   async function discard() {
-    // Live editing saves as it goes: leaving the note flushes its last keystrokes and, if it changed, says so.
+    // Live editing saves as it goes: leaving the note stores its last keystrokes and, if it changed, says so. The session goes on
+    // until the editor closes, and stores whatever is typed up to then.
     const session = collab.current;
-    if (session) {
-      collab.current = null;
-      const edited = session.edited;
-      await session.stop();
-      if (edited) { setStatus(t('All changes saved', '已自动保存')); await load(); }
+    if (!await typingSaved()) return false;
+    if (session?.edited && !session.unsaved) {
+      setStatus(t('All changes saved', '已自动保存')); await load();
+      if (!await typingSaved()) return false;
     }
     if (!dirty && !permissionDirty) return true;
     const message = dirty && permissionDirty
       ? t('Discard unsaved note and permission changes?', '放弃尚未保存的笔记和权限修改？')
       : permissionDirty ? t('Discard unsaved permission changes?', '放弃尚未保存的权限修改？')
         : t('Discard unsaved changes?', '放弃尚未保存的修改？');
-    return confirm({ title: t('Unsaved Changes', '未保存的修改'), message, confirmLabel: t('Discard', '放弃'), danger: true });
+    if (!await confirm({ title: t('Unsaved Changes', '未保存的修改'), message, confirmLabel: t('Discard', '放弃'), danger: true })) return false;
+    if (dirty) await keepDraft(null);
+    return true;
   }
   async function loadFolders() {
     const result = tripId
@@ -457,39 +550,63 @@ function App() {
     const list = Array.isArray(result) ? result : [];
     setFolders(list); return list;
   }
-  // Where the reader left each library, or a trip's notes: the open folder and the previewed note, back on the next visit.
   // What the reader keeps per library or trip is stored under one name for each: the trip, or the private or public library.
   const scopeKey = (kind: string, publicScope = publicMode) =>
     `fieldnotes:${kind}:${tripId ? `trip-${tripId}` : publicScope ? 'public' : 'private'}`;
-  const placeKey = (publicScope = publicMode) => scopeKey('place', publicScope);
-  async function restorePlace(folderList: Folder[], noteList: Note[], publicScope = publicMode) {
-    const place = stored<{ folder: string | null; preview: string | null }>(placeKey(publicScope), { folder: null, preview: null });
+  // Where the reader left each library, or a trip's notes: the open folder and previewed note, or the open note and how far down it
+  // was. TREK keeps it for the tab, since the page's sandbox has no storage of its own; an older TREK keeps nothing.
+  const placeAt = (publicScope = publicMode): [string, SessionScope] => tripId ? ['place', { scope: 'trip' }]
+    : [publicScope ? 'place:public' : 'place:private', { scope: 'plugin' }];
+  const readPlace = async (publicScope = publicMode) => {
+    const [key, scope] = placeAt(publicScope);
+    return await trek.session?.get<Place>(key, scope).catch(() => undefined) ?? null;
+  };
+  async function keepPlace(noteId = note?.id) {
+    const [key, scope] = placeAt();
+    await trek.session?.set(key, { folder: selectedFolderId, preview: previewId, note: noteId ?? null, y: Math.round(window.scrollY),
+      at: Date.now() } satisfies Place, scope).catch(() => {});
+  }
+  const keepPlaceNow = useRef(keepPlace); keepPlaceNow.current = keepPlace;
+  async function restorePlace(folderList: Folder[], noteList: Note[], place: Place | null, reopen = false) {
+    if (!place) return;
     if (place.folder && folderList.some((item) => item.id === place.folder)) setSelectedFolderId(place.folder);
+    const left = noteList.find((item) => item.id === place.note);
+    if (reopen && left && !left.unavailable) { await choose(left); scrollBack(place.y); return; }
     const previewed = noteList.find((item) => item.id === place.preview);
     if (previewed && !isPhone()) await previewNote(previewed);
   }
   useEffect(() => {
-    if (!ready || note || editing || binOpen || results !== null) return;
-    store(placeKey(), { folder: selectedFolderId, preview: previewId });
-  }, [selectedFolderId, previewId, ready]);
-  async function load(search = query, publicScope = publicMode, order = sorting): Promise<Note[]> {
+    if (!ready || (!note && (editing || binOpen || results !== null))) return;
+    void keepPlaceNow.current();
+    if (!note) return;
+    let timer = 0;
+    const later = () => { window.clearTimeout(timer); timer = window.setTimeout(() => void keepPlaceNow.current(), 250); };
+    window.addEventListener('scroll', later, { passive: true });
+    return () => { window.clearTimeout(timer); window.removeEventListener('scroll', later); };
+  }, [selectedFolderId, previewId, note?.id, ready]);
+  // What was deleted lists beside the notes, so its failure is told without holding them back.
+  const deletedUnread = (error: unknown) => { setDeletedNotes([]); setError(messageOf(error)); };
+  async function load(search = queryNow.current, publicScope = publicNow.current): Promise<Note[]> {
     const seq = ++latestRequest.current;
     if (tripId) {
       // Like the library, a trip page holds every note it shares and groups them by folder itself.
       const [result] = await Promise.all([
-        post<{ trip: Trip; notes: Note[] }>('/trip', { action: 'list', trip_id: tripId, q: search.trim() || undefined }), loadDeleted()]);
+        post<{ trip: Trip; notes: Note[] }>('/trip', { action: 'list', trip_id: tripId, q: search.trim() || undefined }),
+        loadDeleted().catch(deletedUnread)]);
       if (seq !== latestRequest.current) return [];
       setNotes(result.notes); setTripTitle(result.trip.title); setResults(search.trim() ? search.trim() : null);
       return result.notes;
     }
-    const route = publicScope ? '/public' : '/notes';
+    const route = publicScope ? '/public' : '/notes'; const order = sortingNow.current;
     const sortQuery = `&sort=${order.key}&order=${order.order}&locale=${encodeURIComponent(context?.locale || 'en')}`;
     // Folders are browsed on the page, so the library asks for every note and groups them itself; the private library also
     // learns whether Recently deleted holds anything.
     const [result] = await Promise.all([invoke<{ notes: Note[] }>(
       `${route}?q=${encodeURIComponent(search)}&limit=${LIBRARY_LIMIT}${sortQuery}`
-    ), loadDeleted(publicScope)]);
-    if (seq !== latestRequest.current) return [];
+    ), loadDeleted(publicScope).catch(deletedUnread)]);
+    // The notes of a library no longer switched to stay off the page.
+    const passed = publicScope !== publicNow.current && scopeWanted.current === !publicScope;
+    if (seq !== latestRequest.current || passed) return [];
     // The library lists notes without their text, which a preview or an opened note reads whole.
     const listed = result.notes.map((item) => ({ ...item, content: '' }));
     setNotes(listed); setResults(search.trim() ? search.trim() : null);
@@ -497,25 +614,52 @@ function App() {
   }
   async function loadCollaborators(item: Note) {
     if (tripId || !owns(item)) { noteMembers.show(null); return; }
-    noteMembers.show(await invoke<{ collaborators: Collaborator[]; candidates: Person[] }>(
-      `/collaborators?note_id=${encodeURIComponent(item.id)}`
-    ));
+    await noteMembers.load(() => invoke(`/collaborators?note_id=${encodeURIComponent(item.id)}`));
   }
   async function loadLinkedTrips(item: Note) {
     if (tripId || !owns(item)) { setLinkedTrips([]); return; }
-    const result = await post<LinkedTrip[]>('/trip', { action: 'links', note_id: item.id });
-    setLinkedTrips(Array.isArray(result) ? result : []);
+    try {
+      const result = await post<LinkedTrip[]>('/trip', { action: 'links', note_id: item.id });
+      setLinkedTrips(Array.isArray(result) ? result : []);
+    } catch { setLinkedTrips(null); }
   }
 
   // A trip page reaches Fieldnotes only through the companion's /trip route, so its links resolve there, among the trip's notes.
   // An embedded note also brings its text.
-  async function resolveReference(reference: string, viewTripId: number | null, embed = false) {
-    try {
-      return viewTripId ? await post<ReferenceTarget>('/trip', { action: 'reference', trip_id: viewTripId, ref: reference, embed })
-        : await invoke<ReferenceTarget>(`/reference?ref=${encodeURIComponent(reference)}${embed ? '&embed=1' : ''}`);
-    } catch { return null; }
+  // Asks a batch at a time; what one answer had no room for goes on in the next. `missed` could not be asked about.
+  async function resolveReferences(references: string[], viewTripId: number | null, embeds = new Set<string>()) {
+    const found: ReferenceTarget[] = []; let queue = references;
+    while (queue.length) {
+      const refs = queue.slice(0, referenceBatch); const body = { refs, embeds: refs.filter((reference) => embeds.has(reference)) };
+      try {
+        type Answer = { references: ReferenceTarget[]; rest: string[] };
+        const { references: some, rest } = viewTripId
+          ? await post<Answer>('/trip', { action: 'reference', trip_id: viewTripId, ...body }) : await post<Answer>('/references', body);
+        found.push(...some); queue = [...rest, ...queue.slice(refs.length)];
+      } catch { return { found, missed: queue }; }
+    }
+    return { found, missed: [] };
   }
-  // A snapshot's cards for its trip's places, bookings, days and stays, read fresh each time it opens; each reference once.
+  const linksUnread = (again: () => Promise<unknown>) => setStatus(t('Some links could not be read.', '有些链接没有读到。'),
+    { label: t('Retry', '重试'), run: () => void run(again) });
+  // Shows where links lead, each asked for once while its note is on screen. Those that could not be read can be asked for again;
+  // answers that come once the page has turned to another note are dropped.
+  async function showReferences(references: string[], viewTripId: number | null, embeds = new Set<string>()): Promise<void> {
+    if (!references.length) return;
+    const requested = requestedReferences.current;
+    const keys = (reference: string) => embeds.has(reference) ? [reference, `embed:${reference}`] : [reference];
+    references.flatMap(keys).forEach((key) => requested.add(key));
+    const { found, missed } = await resolveReferences(references, viewTripId, embeds);
+    if (requested !== requestedReferences.current) return;
+    const links = linksOf(found);
+    setReferenceLinks((current) => mergeLinks(current, links));
+    if (missed.length) {
+      missed.flatMap(keys).forEach((key) => requested.delete(key));
+      linksUnread(async () => { if (requested === requestedReferences.current) await showReferences(missed, viewTripId, embeds); });
+    }
+    if (embeds.size) void hydrateEmbedded(links, viewTripId);
+  }
+  // A snapshot's cards for its trip's items, read fresh each time it opens; each reference once.
   // Library notes never reach a trip's items, so their references stay plain names.
   async function hydrateTrek(content: string, viewTripId: number | null, item: Note | null) {
     if (!viewTripId || item?.mode !== 'snapshot') return;
@@ -529,28 +673,52 @@ function App() {
         ...Object.fromEntries(refs.map((ref) => [`${TREK_PREFIX}${ref}`, { trek: found.get(ref) ?? null }])) }));
     } catch { refs.forEach((ref) => requestedReferences.current.delete(`${TREK_PREFIX}${ref}`)); }
   }
+  // What is stored about the pages a note shows as mentions, bookmarks or videos, each once; nothing is fetched from them here.
+  // A note not saved yet has no id to be read through, so each is asked for as when its writer gave the link its look.
+  async function hydratePreviews(content: string, noteId: string, viewTripId: number | null) {
+    const urls = styledLinks(content).filter((url) => !requestedReferences.current.has(`${noteId} ${url}`));
+    urls.forEach((url) => requestedReferences.current.add(`${noteId} ${url}`));
+    if (!noteId) { await Promise.all(urls.map(fetchPreview)); return; }
+    for (let at = 0; at < urls.length; at += assetBatch) {
+      const body = { note_id: noteId, urls: urls.slice(at, at + assetBatch) };
+      try {
+        keepPreviews((viewTripId ? await post<Previews>('/trip', { action: 'previews', trip_id: viewTripId, ...body })
+          : await post<Previews>('/previews', body)).previews);
+      } catch { urls.slice(at).forEach((url) => requestedReferences.current.delete(`${noteId} ${url}`)); return; }
+    }
+  }
+  const keepPreviews = (found: Previews['previews'] = {}) => {
+    if (Object.keys(found).length) setReferenceLinks((current) => ({ ...current,
+      ...Object.fromEntries(Object.entries(found).map(([url, preview]) => [url, { preview }])) }));
+  };
+  // Asks the server to find out about one page, because its link was just given a look.
+  async function fetchPreview(url: string) {
+    const body = { ...(note ? { note_id: note.id } : {}), urls: [url], fetch: true };
+    if (note) requestedReferences.current.add(`${note.id} ${previewKey(url)}`);
+    try {
+      const { previews } = tripId ? await post<Previews>('/trip', { action: 'previews', trip_id: tripId, ...body })
+        : await post<Previews>('/previews', body);
+      keepPreviews(previews);
+      return previews[previewKey(url)!] ?? null;
+    } catch { return null; }
+  }
+  const askTitle = () => setStatus(t('No title came back. Type one over the address.', '没有取到标题，可以直接输入一个替换网址。'));
   // Embedded notes show their own links and images, so those resolve as well, once.
   async function hydrateEmbedded(links: ReferenceLinks, viewTripId: number | null) {
     const embedded = Object.values(links).filter((link) => typeof link.content === 'string');
-    const nested = [...new Set(embedded.flatMap((link) => referenceSourcesInMarkdown(link.content!)))]
-      .filter((reference) => !requestedReferences.current.has(reference));
-    nested.forEach((reference) => requestedReferences.current.add(reference));
-    const images = embedded.map((link) => [link.id!, imageSourcesInMarkdown(link.content!)
-      .filter((source) => !requestedImages.current.has(`${link.id} ${source}`))] as const);
-    images.forEach(([noteId, sources]) => sources.forEach((source) => requestedImages.current.add(`${noteId} ${source}`)));
-    const [more, pictures] = await Promise.all([Promise.all(nested.map((reference) => resolveReference(reference, viewTripId))),
-      Promise.all(images.map(([noteId, sources]) => resolveImages(noteId, viewTripId, sources))).then((lists) => lists.flat())]);
-    if (nested.length) setReferenceLinks((current) => mergeLinks(current, linksOf(more)));
-    if (pictures.length) setImageSources((current) => ({ ...current, ...Object.fromEntries(pictures) }));
+    embedded.forEach((link) => {
+      void hydratePreviews(link.content!, link.id!, viewTripId);
+      showImages(link.id!, viewTripId, imageSourcesInMarkdown(link.content!)
+        .filter((source) => !requestedImages.current.has(`${link.id} ${source}`)));
+    });
+    await showReferences([...new Set(embedded.flatMap((link) => referenceSourcesInMarkdown(link.content!)))]
+      .filter((reference) => !requestedReferences.current.has(reference)), viewTripId);
   }
   async function hydrateReferences(item: Note, viewTripId: number | null) {
     const references = referenceSourcesInMarkdown(item.content); const embeds = new Set(embedSourcesInMarkdown(item.content));
-    requestedReferences.current = new Set([...references, ...[...embeds].map((reference) => `embed:${reference}`)]);
-    if (!references.length) { setReferenceLinks({}); await hydrateTrek(item.content, viewTripId, item); return; }
-    const links = linksOf(await Promise.all(references.map((reference) => resolveReference(reference, viewTripId, embeds.has(reference)))));
-    setReferenceLinks(links);
-    await hydrateTrek(item.content, viewTripId, item);
-    if (embeds.size) await hydrateEmbedded(links, viewTripId);
+    requestedReferences.current = new Set();
+    await Promise.all([showReferences(references, viewTripId, embeds), hydratePreviews(item.content, item.id, viewTripId),
+      hydrateTrek(item.content, viewTripId, item)]);
   }
   // Links typed by hand or by a co-editor resolve once typing settles, each target once; a link turned into an embed again
   // with its text.
@@ -558,18 +726,10 @@ function App() {
     window.clearTimeout(referenceTimer.current);
     referenceTimer.current = window.setTimeout(() => {
       void hydrateTrek(content, tripId, note);
+      if (note) void hydratePreviews(content, note.id, tripId);
       const embeds = new Set(embedSourcesInMarkdown(content));
-      for (const reference of referenceSourcesInMarkdown(content)) {
-        const embed = embeds.has(reference); const key = embed ? `embed:${reference}` : reference;
-        if (requestedReferences.current.has(key)) continue;
-        requestedReferences.current.add(key); requestedReferences.current.add(reference);
-        void resolveReference(reference, tripId, embed).then((entry) => {
-          const links = linksOf([entry]);
-          if (!links[reference]) return;
-          setReferenceLinks((current) => mergeLinks(current, links));
-          if (embed) void hydrateEmbedded(links, tripId);
-        });
-      }
+      void showReferences(referenceSourcesInMarkdown(content).filter((reference) =>
+        !requestedReferences.current.has(embeds.has(reference) ? `embed:${reference}` : reference)), tripId, embeds);
     }, 800);
   }
   // Links and images still settling belong to the note they were typed in.
@@ -639,7 +799,7 @@ function App() {
   }
   useEffect(() => {
     setLinkGaps([]); setDismissedGaps([]);
-    if (editing && note && !tripId && !createTripId) {
+    if (editing && note && !tripId) {
       void checkLinks(note.id, referenceSourcesInMarkdown(note.content).filter(isNoteId), false);
     }
   }, [editing, note?.id]);
@@ -649,7 +809,7 @@ function App() {
       const result = tripId ? await post<Result>('/trip', { action: 'backlinks', trip_id: tripId, note_id: item.id })
         : await invoke<Result>(`/backlinks?note_id=${encodeURIComponent(item.id)}`);
       setBacklinks(Array.isArray(result?.notes) ? result.notes : []); setMentions(Array.isArray(result?.mentions) ? result.mentions : []);
-    } catch { setBacklinks([]); setMentions([]); }
+    } catch { setBacklinks(null); setMentions([]); }
   }
   // What an earlier version shows besides its text: its images and the links the open note has not resolved yet.
   async function versionAssets(content: string, versionId: string | null): Promise<[ImageSources, ReferenceLinks]> {
@@ -659,12 +819,13 @@ function App() {
       || (embeds.has(reference) && referenceLinks[reference].content === undefined));
     const sources = imageSourcesInMarkdown(content);
     const known = versionId ? [] : sources.filter((source) => imageSources[source]);
-    const [images, links] = await Promise.all([
+    const [images, { found, missed }] = await Promise.all([
       resolveImages(note.id, tripId, sources.filter((source) => !known.includes(source)), versionId || undefined),
-      Promise.all(missing.map((reference) => resolveReference(reference, tripId, embeds.has(reference)))),
+      resolveReferences(missing, tripId, embeds),
     ]);
+    if (missed.length) linksUnread(async () => reloadVersion.current());
     return [{ ...Object.fromEntries(known.map((source) => [source, imageSources[source]])), ...Object.fromEntries(images) },
-      { ...referenceLinks, ...linksOf(links) }];
+      { ...referenceLinks, ...linksOf(found) }];
   }
   // Restoring is one more change: the text it replaces stays in the history.
   async function restoreVersion(version: Version) {
@@ -674,7 +835,7 @@ function App() {
         version: note.version })
       : await post<Note>('/restore', { note_id: note.id, version_id: version.id, version: note.version });
     setHistoryOpen(false); setNote(saved); setDraft(draftOf(saved));
-    await hydrateImages(saved, tripId); await hydrateReferences(saved, tripId); await loadBacklinks(saved); await load();
+    hydrateImages(saved, tripId); await hydrateReferences(saved, tripId); await loadBacklinks(saved); await load();
     setStatus(t('Restored the version from {time}.', '已恢复 {time} 的版本。',
       { time: new Intl.DateTimeFormat(context?.locale, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(version.edited_at)) }));
   }
@@ -686,20 +847,20 @@ function App() {
     setStatus(t('Linked the mentions in “{note}”.', '已链接“{note}”中的提及。', { note: source.title }));
   }
   // Resolves image sources to data URLs, or to IMAGE_ERROR plus a readable reason, a batch per request so a note full of images
-  // stays within what TREK lets a plugin call; a batch refused while Fieldnotes is busy waits and asks again. An image of an
+  // stays within what TREK lets a plugin call; what Fieldnotes was too busy for waits (see `patient`). An image of an
   // earlier version is asked for with that version, as the note itself may no longer show it.
   async function resolveImages(noteId: string, viewTripId: number | null, sources: string[], versionId?: string) {
-    type Batch = { images: { source: string; data_url?: string; error?: string; status?: number; template?: string }[];
-      rest: string[] };
+    type Batch = { images: { source: string; data_url?: string; error?: string; status?: number; template?: string;
+      params?: { host?: string } }[]; rest: string[] };
     const resolved: (readonly [string, string])[] = []; let queue = sources;
     while (queue.length) {
       const batch = queue.slice(0, assetBatch); queue = queue.slice(assetBatch);
       const body = { note_id: noteId, sources: batch, ...(viewTripId ? { trip_id: viewTripId } : {}),
         ...(versionId ? { version_id: versionId } : {}) };
       try {
-        const result = await whenIdle(() => viewTripId ? post<Batch>('/trip', { action: 'assets', ...body }) : post<Batch>('/assets', body));
+        const result = await post<Batch>(viewTripId ? '/trip' : '/assets', viewTripId ? { action: 'assets', ...body } : body);
         for (const image of result.images) {
-          resolved.push([image.source, image.data_url
+          resolved.push([image.source, image.data_url ?? (image.params?.host && `${IMAGE_BLOCKED}${image.params.host}`)
             ?? `${IMAGE_ERROR}${imageFailure(new RequestError(image.error || '', image.status || 0, image.template || ''))}`]);
         }
         queue = [...result.rest, ...queue];
@@ -707,26 +868,29 @@ function App() {
     }
     return resolved;
   }
-  async function hydrateImages(item: Note, viewTripId: number | null) {
-    const sources = imageSourcesInMarkdown(item.content);
-    requestedImages.current = new Set(sources.map((source) => `${item.id} ${source}`));
-    setImageSources(Object.fromEntries(await resolveImages(item.id, viewTripId, sources)));
+  // Pictures come in beside whatever the page does next, as one from a slow website would otherwise hold it up; those that come once
+  // the page has asked for a note's pictures afresh are dropped.
+  function showImages(noteId: string, viewTripId: number | null, sources: string[]) {
+    const requested = requestedImages.current; sources.forEach((source) => requested.add(`${noteId} ${source}`));
+    if (!sources.length) return;
+    void resolveImages(noteId, viewTripId, sources).then((images) => {
+      if (requested === requestedImages.current) setImageSources((current) => ({ ...current, ...Object.fromEntries(images) }));
+    });
+  }
+  function hydrateImages(item: Note, viewTripId: number | null) {
+    requestedImages.current = new Set();
+    showImages(item.id, viewTripId, imageSourcesInMarkdown(item.content));
   }
   // While co-editing, images others insert arrive as text: fetch each new source once, after typing settles.
   function hydrateNewImages(item: Note, content: string) {
     window.clearTimeout(hydrateTimer.current);
     hydrateTimer.current = window.setTimeout(() => {
-      const fresh = imageSourcesInMarkdown(content).filter((source) => !requestedImages.current.has(`${item.id} ${source}`));
-      fresh.forEach((source) => requestedImages.current.add(`${item.id} ${source}`));
-      if (fresh.length) {
-        void resolveImages(item.id, tripId, fresh).then((images) => setImageSources((current) => ({ ...current, ...Object.fromEntries(images) })));
-      }
+      showImages(item.id, tripId, imageSourcesInMarkdown(content)
+        .filter((source) => !requestedImages.current.has(`${item.id} ${source}`)));
     }, 800);
   }
   function imageFailure(error: unknown) {
     const message = error instanceof RequestError ? error.template : '';
-    if (/host is not allowed/i.test(message))
-      return t('this site is not allowed — copy the image itself and paste it here', '该网站不在允许列表，请复制图片本身后粘贴');
     if (/was deleted/i.test(message)) return t('the file was deleted', '文件已被删除');
     return t('image could not be loaded', '图片无法加载');
   }
@@ -807,50 +971,73 @@ function App() {
       }
     });
   }
-  useEffect(() => {
-    if (!context) return;
-    setNote(null); setEditing(false); setPublicMode(false); setImageSources({}); noteMembers.show(null);
-    folderMembers.show(null); setSelectedFolderId(null); setDays([]); setDayId(''); setReady(false);
-    // The skeleton already says "loading", so the status line stays quiet; a failed load still shows its error.
-    void run(async () => { try {
+  // The page's first load, up to what it was opened for. Until it has all arrived, Refresh runs it again; what a trip or the library
+  // staged for the reader is handed over only once, so it is asked for last and kept until it is used.
+  const opened = useRef(false);
+  const staged = useRef<{ intent?: TripCreateIntent | null; noteId?: string | null }>({});
+  async function openPage() {
+    setPublicMode(false); setQuery('');
+    try {
       const loadedFolders = await loadFolders();
       const loadedNotes = await load('', false);
-      if (!tripId) {
-        setReady(true); await restorePlace(loadedFolders, loadedNotes, false);
-        const [availableTrips, intent] = await Promise.all([
-          invoke<Trip[]>('/trips'), post<TripCreateIntent | null>('/trip-intent', { action: 'take' }),
-        ]);
-        setTrips(availableTrips);
-        const targetTrip = intent ? availableTrips.find((item) => Number(item.id) === intent.tripId) : null;
-        if (intent && targetTrip) {
-          setCreateTripId(intent.tripId); setCreateTripFolderId(intent.tripFolderId); setCreateTripTitle(intent.title || targetTrip.title);
-          setDraft(empty); setEditing(true);
-        }
-      } else {
-        try { await post('/trip', { action: 'can_edit', trip_id: tripId }); setCanEditTrip(true); }
-        catch { setCanEditTrip(false); }
-        setReady(true);
+      // The note left open is a convenience; failing to read it holds up nothing else.
+      const restore = (list: Note[], place: Place | null, reopen: boolean) => restorePlace(loadedFolders, list, place, reopen)
+        .catch((error) => setError(messageOf(error)));
+      if (tripId) {
+        const allowed = await post('/trip', { action: 'can_edit', trip_id: tripId }).then(() => true, (error) => {
+          if (error instanceof RequestError && error.code >= 400 && error.code < 500 && error.code !== 429) return false;
+          throw error;
+        });
+        const left = await readPlace(); // before the page is ready, which keeps its own, still empty place
+        setCanEditTrip(allowed); setReady(true);
         setDays(await post<Day[]>('/trip', { action: 'days', trip_id: tripId }));
-        const pending = await trek.session?.get<{ tripId: number; noteId: string }>('open_trip_note');
-        if (pending && Number(pending.tripId) === tripId) {
-          await trek.session?.remove('open_trip_note');
-          const pendingNote = loadedNotes.find((item) => item.id === pending.noteId);
-          if (pendingNote) await choose(pendingNote);
-        } else await restorePlace(loadedFolders, loadedNotes);
+        // Someone the library sent here came for that note; anyone else gets back the one they had open.
+        staged.current.noteId ??= await post<{ note_id: string | null }>('/trip', { action: 'take_note', trip_id: tripId })
+          .then((sent) => sent?.note_id, (error) => { if (isBusy(error)) throw error; return null; });
+        opened.current = true;
+        const chosen = loadedNotes.find((item) => item.id === staged.current.noteId);
+        if (chosen) await choose(chosen); else await restore(loadedNotes, left, true);
+        return;
       }
-    } finally { setReady(true); } }, { silent: true });
-  }, [tripId, context?.userId]);
+      const [availableTrips, mine, shared] = await Promise.all([invoke<Trip[]>('/trips'), readPlace(false), readPlace(true)]);
+      const unsaved = await readDraft(loadedFolders, availableTrips);
+      const intent = staged.current.intent ??= await post<TripCreateIntent | null>('/trip-intent', { action: 'take' });
+      // Someone a trip sent here came for that; anyone else gets back the new note they had not saved, or else the note they had
+      // open, in whichever library it was.
+      const reopen = !intent && !unsaved;
+      const inPublic = reopen && Boolean(shared?.note) && shared!.at > (mine?.at ?? 0);
+      const listed = inPublic ? await load('', true) : loadedNotes;
+      opened.current = true;
+      if (inPublic) setPublicMode(true);
+      setTrips(availableTrips); setReady(true);
+      await restore(listed, inPublic ? shared : mine, reopen);
+      const targetTrip = intent ? availableTrips.find((item) => Number(item.id) === intent.tripId) : null;
+      if (intent?.wants === 'library' && targetTrip) setAddingTo(intent);
+      else if (intent?.wants && targetTrip) await confirmForTrip(intent);
+      else if (intent && targetTrip) {
+        await beginNote(unsaved, empty, { id: intent.tripId, folderId: intent.tripFolderId, title: intent.title || targetTrip.title });
+      } else if (!intent && unsaved) await openDraft(unsaved);
+    } finally { setReady(true); }
+  }
+  // The skeleton already says "loading", so the status line stays quiet; a failed load still shows its error.
+  useEffect(() => { if (context) void run(openPage, { silent: true }); }, []);
 
+  // Everything the page holds about the open note, cleared together, so the next one never shows, or saves, what belonged to it.
+  function clearNote() {
+    setNote(null); setEditing(false); setImageSources({}); setReferenceLinks({}); setLinkedTrips([]); noteMembers.show(null);
+    setComments([]); setPendingQuote(null); setActiveThread(null); setBacklinks([]); setMentions([]);
+    setShareOpen(false); setHistoryOpen(false); setGrantGap(null);
+  }
   async function choose(item: Note) {
     if (!await discard()) return;
     if (!tripId) { setTarget(''); setDayId(''); setDays([]); }
     const next = tripId ? item : await invoke<Note>(`/note?id=${encodeURIComponent(item.id)}`);
-    setNote(next); setImageSources({}); setReferenceLinks({}); setDraft(next.unavailable ? empty : draftOf(next)); setEditing(false);
-    setLinkedTrips([]); setComments([]); setPendingQuote(null); setActiveThread(null); setBacklinks([]); setMentions([]);
+    clearNote(); setNote(next); setDraft(next.unavailable ? empty : draftOf(next));
     // The note is on screen; what fills in around it is fetched together, so the page is free again sooner.
     if (!next.unavailable) {
-      await Promise.all([hydrateImages(next, tripId), hydrateReferences(next, tripId), loadBacklinks(next), loadCollaborators(next),
-        loadLinkedTrips(next), loadComments(next)]);
+      hydrateImages(next, tripId);
+      await Promise.all([hydrateReferences(next, tripId), loadBacklinks(next), loadCollaborators(next), loadLinkedTrips(next),
+        loadComments(next)]);
     }
     return next;
   }
@@ -890,14 +1077,28 @@ function App() {
   function quote(anchor: Anchor) {
     setPendingQuote(anchor); setActiveThread(null); toggleComments(true);
   }
+  const convertQuestion = () => ({ title: t('Convert to Snapshot', '转为快照'), confirmLabel: t('Convert', '转换'),
+    message: t('Convert to a snapshot? The trip keeps its own copy, which no longer follows the author’s edits and stays if they leave.',
+      '转为快照？这次旅行会保留一份副本，不再同步作者之后的修改，作者删除原文或离开旅行也不受影响。') });
+  // Acts on a trip's note. When TREK cannot tell the trip page who is signed in, a private note's rights are asked on the library's
+  // own page instead, which opens to confirm; null says it is waiting there, or that it would have to without `stage`.
+  async function tripWish(action: TripWish, target: number, noteId: string, stage = true) {
+    const answer = await post<Note | { staged: boolean }>('/trip', { action, trip_id: target, note_id: noteId, stage });
+    return 'staged' in answer ? null : answer;
+  }
+  // The other end of that trip: the person signed in here answers for themselves, whoever sent them, then goes back.
+  async function confirmForTrip({ tripId: target, title, wants, note: item, refused }: TripCreateIntent) {
+    if (!item) { if (refused) setError(refusal(refused, context?.locale)); return; }
+    const question = wants === 'snapshot_convert' ? convertQuestion() : { title: t('Recover', '恢复'), confirmLabel: t('Recover', '恢复'),
+      message: t('Share this note live with the trip again?', '重新把这篇笔记实时共享到旅行？') };
+    if (await confirm({ ...question, message: `${item.title} · ${title}\n${question.message}` }))
+      await post('/trip', { action: wants, trip_id: target, note_id: item.id });
+    await leave(tripTab(target));
+  }
   async function convertToSnapshot(item = note) {
-    if (!tripId || !item) return;
-    if (!await confirm({
-      title: t('Convert to Snapshot', '转为快照'), confirmLabel: t('Convert', '转换'),
-      message: t('Convert to a snapshot? The trip keeps its own copy, which no longer follows the author’s edits and stays if they leave.',
-        '转为快照？这次旅行会保留一份副本，不再同步作者之后的修改，作者删除原文或离开旅行也不受影响。')
-    })) return;
-    const saved = await post<Note>('/trip', { action: 'snapshot_convert', trip_id: tripId, note_id: item.id });
+    if (!tripId || !item || !await confirm(convertQuestion())) return;
+    const saved = await tripWish('snapshot_convert', tripId, item.id);
+    if (!saved) { await leave('/plugins/fieldnotes'); return; }
     if (note?.id === item.id) { setNote(saved); setDraft(draftOf(saved)); }
     await load(); setStatus(t('Converted to a snapshot.', '已转为快照。'));
   }
@@ -914,19 +1115,17 @@ function App() {
     const target = shared.find((item) => item.id === id);
     if (target) await choose(target);
   }
-  const update = (key: keyof Draft, value: Draft[typeof key]) => setDraft((prev) => ({ ...prev, [key]: value }));
+  const update = (key: keyof Draft, value: Draft[typeof key]) => setDraft({ ...draftNow.current, [key]: value });
   async function loadFolderCollaborators(folderId: string | null) {
     const folder = folders.find((item) => item.id === folderId);
     if (!folderId || tripId || !folder?.can_manage) { folderMembers.show(null); return; }
-    folderMembers.show(await post<{ collaborators: Collaborator[]; candidates: Person[] }>(
-      '/folder', { action: 'collaborators', folder_id: folderId }
-    ));
+    await folderMembers.load(() => post('/folder', { action: 'collaborators', folder_id: folderId }));
   }
   async function selectFolder(folderId: string | null) {
     if (!await discard()) return;
     const depth = (id: string | null) => finder.pathTo(id).length;
     slideContent(depth(folderId) < depth(selectedFolderId) ? 'backward' : 'forward');
-    setSelectedFolderId(folderId); setNote(null); setImageSources({}); setEditing(false); setPreviewId(null);
+    setSelectedFolderId(folderId); clearNote(); setPreviewId(null);
     setBinOpen(false);
   }
   // Selecting a note in the column view shows it in the preview column, with its images and links resolved.
@@ -935,7 +1134,7 @@ function App() {
     if (item.unavailable) return;
     const read = tripId ? item : await invoke<Note>(`/note?id=${encodeURIComponent(item.id)}`);
     if (previewing.current !== item.id) return;
-    setPreviewRead(read); await hydrateImages(read, tripId); await hydrateReferences(read, tripId);
+    setPreviewRead(read); hydrateImages(read, tripId); await hydrateReferences(read, tripId);
   }
   async function clearSearch() {
     setQuery(''); await load('');
@@ -949,16 +1148,20 @@ function App() {
   // A trip's folders take the library's actions under a `folder_` prefix, through the trip's own route.
   const folderRequest = (action: string, body: Record<string, unknown>) => tripId
     ? post('/trip', { action: `folder_${action}`, trip_id: tripId, ...body }) : post('/folder', { action, ...body });
+  // What is made goes to the library chosen when it was asked for, even if that one then cannot be read, so nothing meant to be
+  // private turns out public; and to the open folder unless that is in the library being left.
+  const making = (folderId: string | null) => ({ visibility: showsPublic ? 'public' as const : 'private' as const,
+    folderId: showsPublic === publicMode ? folderId : null });
   async function createFolder() {
     if (!newFolderName.trim()) return;
-    await folderRequest('create', { name: newFolderName.trim(), icon: newFolderIcon.trim() || null, parent_id: selectedFolderId,
-      ...(tripId ? {} : { visibility: scope }) });
+    const { visibility, folderId } = making(selectedFolderId);
+    await folderRequest('create', { name: newFolderName.trim(), icon: newFolderIcon || null, parent_id: folderId,
+      ...(tripId ? {} : { visibility }) });
     resetNewFolder(false); await loadFolders();
   }
   async function openLinkedTrip(trip: LinkedTrip) {
-    if (!note || !trek.session) { trek.navigate(`/trips/${trip.id}`); return; }
-    await trek.session.set('open_trip_note', { tripId: trip.id, noteId: note.id });
-    trek.navigate(`/trips/${trip.id}`);
+    if (note) await post('/trip', { action: 'open_note', trip_id: trip.id, note_id: note.id });
+    await leave(tripTab(trip.id));
   }
   async function deleteFolder(folder: Folder) {
     if (!await confirm({
@@ -973,38 +1176,46 @@ function App() {
     }
     await loadFolders();
   }
-  async function updateFolderIcon(icon: string, folder: Folder) {
+  async function updateFolderIcon(icon: string | null, folder: Folder) {
     if (!folder?.can_manage) return;
-    await folderRequest('icon', { folder_id: folder.id, icon: icon.trim() || null });
+    await folderRequest('icon', { folder_id: folder.id, icon });
     await loadFolders();
   }
   const folderSettingsActions = (folder: Folder) => ({
-    onIconDraft: (icon: string) => setFolders((items) => items.map((item) => item.id === folder.id ? { ...item, icon } : item)),
-    onIcon: (icon: string) => void run(() => updateFolderIcon(icon, folder)),
-    onVisibility: (visibility: string) => void run(() => moveToLibrary('folder', folder.id, folder.parent_id,
+    onIcon: (icon: string | null) => void run(() => updateFolderIcon(icon, folder)),
+    onVisibility: tripId ? undefined : (visibility: string) => void run(() => moveToLibrary('folder', folder.id, folder.parent_id,
       visibility as 'private' | 'public')),
   });
+  // One window for a folder's settings: its icon, and in the library who can see it.
   async function openFolderPermissions(folder: Folder) {
-    if (tripId || !folder.can_manage) return;
+    if (!folder.can_manage) return;
     permissionTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setPermissionFolderId(folder.id); await loadFolderCollaborators(folder.id);
+    setPermissionFolderId(folder.id);
+    if (!tripId) await loadFolderCollaborators(folder.id);
   }
   // A new key starts in its natural order, names A to Z and dates newest first; the same key keeps its order.
   async function changeSorting(key: Sorting['key'], order = key === sorting.key ? sorting.order : key === 'name' ? 'asc' : 'desc') {
     const next = { key, order }; setSorting(next); setSortOpen(false);
     try { window.localStorage.setItem(SORT_KEY, JSON.stringify(next)); } catch { /* a convenience; the order still applies */ }
-    if (!tripId) await load(query, publicMode, next);
+    if (!tripId) await load();
   }
-  // The other library is fetched first and swapped in whole, so no frame shows one library's notes under the other's name.
+  // The tab and the search box follow the tap at once, whatever is still running, so what is typed from then on stays.
+  function chooseLibrary(nextPublic: boolean) {
+    setScopeTarget(nextPublic); setQuery('');
+    void run(() => switchLibrary(nextPublic), { key: `library:${nextPublic ? 'public' : 'private'}` });
+  }
+  // The other library is fetched first and swapped in whole, so no frame shows one library's notes under the other's name. A tap
+  // back meanwhile leaves the page to the switch it asked for, which runs next.
   async function switchLibrary(nextPublic: boolean) {
-    if (!await discard()) return;
-    setScopeTarget(nextPublic);
-    let loaded: Note[];
-    try { loaded = await load('', nextPublic); } finally { setScopeTarget(null); }
-    slideContent(nextPublic ? 'forward' : 'backward');
-    setPublicMode(nextPublic); setSelectedFolderId(null); setNote(null); setImageSources({}); setEditing(false);
-    setQuery(''); setPreviewId(null); setBinOpen(false); setSelection([]);
-    await restorePlace(folders, loaded, nextPublic);
+    try {
+      if (!await discard()) return;
+      const loaded = await load('', nextPublic);
+      if (scopeWanted.current !== nextPublic) return;
+      if (nextPublic !== publicNow.current) slideContent(nextPublic ? 'forward' : 'backward');
+      setPublicMode(nextPublic); setSelectedFolderId(null); clearNote();
+      setPreviewId(null); setBinOpen(false); setSelection([]);
+      await restorePlace(folders, loaded, await readPlace(nextPublic));
+    } finally { if (scopeWanted.current === nextPublic) setScopeTarget(null); }
   }
   async function saveFolderRoleChanges() {
     const folderId = permissionFolderId;
@@ -1012,34 +1223,52 @@ function App() {
     await post('/folder', { action: 'bulk_roles', folder_id: folderId, changes: folderMembers.changes });
     await loadFolderCollaborators(folderId); setStatus(t('Permissions updated.', '权限已更新。'));
   }
-  async function save() {
-    if (createTripId && !note) {
-      await post<Note>('/trip-note', {
-        trip_id: createTripId, trip_folder_id: createTripFolderId, library_folder_id: draft.folder_id,
-        title: draft.title, content: draft.content, icon: draft.icon, properties: draft.properties
-      });
-      trek.navigate(`/trips/${createTripId}?tab=plugin%3Afieldnotes-trip`);
-      return;
-    }
-    const saved = await post<Note>('/save', {
-      id: note?.id, version: note?.version, title: draft.title, content: draft.content, icon: draft.icon,
-      properties: draft.properties, visibility: draft.visibility, folder_id: draft.folder_id
-    });
-    setNote(saved); setDraft(draftOf(saved)); setEditing(false);
-    if (!note) await loadCollaborators(saved);
-    await hydrateImages(saved, null); await hydrateReferences(saved, null); await load(); setStatus(t('Saved.', '已保存。'));
+  // Saves the new note, again under its id if something was typed or put in meanwhile, so closing the form drops nothing.
+  async function save(): Promise<string | undefined> {
+    let sent: Draft; let saved: Note;
+    do {
+      sent = draftNow.current; const { visibility, folder_id, ...fields } = sent; const body = { new_id: draftId.current, ...fields };
+      // Sent again under one id it is still one note, so it waits out a busy spell.
+      saved = await whenIdle(() => createTrip ? post<Note>('/trip-note',
+        { ...body, trip_id: createTrip.id, trip_folder_id: createTrip.folderId, library_folder_id: folder_id })
+        : post<Note>('/save', { ...body, visibility, folder_id }));
+    } while (draftNow.current !== sent);
+    if (createTrip) { await keepDraft(null); return undefined; }
+    setNote(saved); setDraft(draftOf(saved)); setEditing(false); await keepDraft(null);
+    await loadCollaborators(saved);
+    hydrateImages(saved, null); await hydrateReferences(saved, null); await load(); setStatus(t('Saved.', '已保存。'));
+    return saved.id;
+  }
+  async function submit() {
+    await save();
+    if (createTrip) await leave(tripTab(createTrip.id), { settled: true });
   }
   async function cancelEditing() {
     if (!await discard()) return;
-    if (createTripId) trek.navigate(`/trips/${createTripId}?tab=plugin%3Afieldnotes-trip`);
+    if (createTrip) await leave(tripTab(createTrip.id), { settled: true });
     else setEditing(false);
   }
-  function createForCurrentTrip(folderId = selectedFolderId) {
+  // Writing a note for the trip and choosing one from the library both happen on the library's own page, signed in as its reader.
+  function openLibraryFor(action: 'begin_note' | 'begin_library', folderId = selectedFolderId) {
     if (!tripId) return;
     void run(async () => {
-      await post('/trip', { action: 'begin_note', trip_id: tripId, trip_folder_id: folderId });
-      trek.navigate('/plugins/fieldnotes');
+      await post('/trip', { action, trip_id: tripId, trip_folder_id: folderId });
+      await leave('/plugins/fieldnotes');
     });
+  }
+  async function addToTrip({ tripId: target, tripFolderId }: TripCreateIntent, additions: Addition[]): Promise<AddResult> {
+    const result: AddResult = { added: [], failed: [] };
+    for (let at = 0; at < additions.length; at += tripAddBatch) {
+      const batch = additions.slice(at, at + tripAddBatch);
+      try {
+        const answer = await post<{ added: string[]; failed: (Envelope & { note_id: string })[] }>('/trip-add',
+          { trip_id: target, trip_folder_id: tripFolderId, notes: batch });
+        result.added.push(...answer.added);
+        result.failed.push(...answer.failed.map((item) => ({ note_id: item.note_id, reason: refusal(item, context?.locale) })));
+      } catch (error) { result.failed.push(...batch.map((item) => ({ note_id: item.note_id, reason: messageOf(error) }))); }
+    }
+    if (!result.failed.length) await leave(tripTab(target));
+    return result;
   }
   async function setDestination(value: string) {
     setTarget(value); setDayId(''); setDays([]);
@@ -1098,25 +1327,48 @@ function App() {
     setShareOpen(false);
     if (note && noteMembers.changes.length) await loadCollaborators(note);
   }
+  // Acts on several rows one after another, each waiting out a busy spell; all of them can be sent twice without harm. It stops at
+  // the first that fails. What was done is done, so the page goes on with that part and then calls `tell`.
+  async function each<T extends { id: string }>(items: T[], act: (item: T) => Promise<unknown>) {
+    const done: T[] = [];
+    try { for (const item of items) { await whenIdle(() => act(item)); done.push(item); } }
+    catch (error) {
+      const names = items.slice(done.length).map((item) => isolate(nameOf(item.id) || (item as { title?: string }).title || ''));
+      const failure = items.length === 1 ? messageOf(error) : t('Not finished: {names}. {reason}', '没有完成：{names}。{reason}',
+        { names: names.join(', '), reason: messageOf(error) });
+      return { done, tell: () => setError(failure) };
+    }
+    return { done, tell: () => {} };
+  }
   // Deleting from the library, or removing from a trip, sends notes to Recently Deleted; one Undo brings them all back.
   async function deleteNotes(items: Note[]) {
-    for (const item of items) {
-      if (tripId) await post('/trip', { action: 'unlink', trip_id: tripId, note_id: item.id });
-      else await post('/archive', { id: item.id, version: item.version });
-    }
-    if (note && items.some((item) => item.id === note.id)) setNote(null);
-    if (items.some((item) => item.id === previewId)) setPreviewId(null);
-    setSelection([]); await load();
-    const recover = (item: Note) => tripId ? post('/trip', { action: 'deleted_recover', trip_id: tripId, note_id: item.id })
-      : post('/deleted', { action: 'recover', id: item.id });
-    setStatus(items.length > 1
-      ? t('Moved {count} notes to Recently deleted.', '已将 {count} 篇笔记移到“最近删除”。', { count: items.length })
-      : t('Moved to Recently deleted.', '已移到“最近删除”。'),
-    undoable(async () => { for (const item of items) await recover(item); }));
+    const { done, tell } = await each(items, (item) => tripId ? post('/trip', { action: 'unlink', trip_id: tripId, note_id: item.id })
+      : post('/archive', { id: item.id, version: item.version }));
+    if (note && done.some((item) => item.id === note.id)) clearNote();
+    if (done.some((item) => item.id === previewId)) setPreviewId(null);
+    // What is left stays chosen, ready to be tried again.
+    setSelection(items.length > 1 ? items.slice(done.length).map((item) => item.id) : []); tell(); await load();
+    if (done.length) setStatus(done.length > 1
+      ? t('Moved {count} notes to Recently deleted.', '已将 {count} 篇笔记移到“最近删除”。', { count: done.length })
+      : t('Moved to Recently deleted.', '已移到“最近删除”。'), { label: t('Undo', '撤销'), run: () => void run(() => undoDelete(done)) });
+  }
+  // A trip's page that cannot tell who is signed in recovers a private note on the library's page, which asks about one at a time.
+  async function undoDelete(items: Note[]) {
+    let waiting = 0;
+    const { done, tell } = await each(items, async (item) => {
+      if (!tripId) await post('/deleted', { action: 'recover', id: item.id });
+      else if (!await tripWish('deleted_recover', tripId, item.id, items.length === 1)) waiting += 1;
+    });
+    if (waiting && items.length === 1) { await leave('/plugins/fieldnotes'); return; }
+    // Recently Deleted reloads whether or not it is open, since its row at the foot of the column shows only while it holds a note.
+    tell(); await load();
+    if (waiting) {
+      await openBin(); setStatus(t('Recover these one at a time in Recently Deleted.', '这些笔记需要在“最近删除”里逐篇恢复。'));
+    } else if (done.length) setStatus(t('Note recovered.', '笔记已恢复。'));
   }
   // Each library's Recently deleted holds its owner's notes that would return to it; a trip's holds what its editors removed, and
   // others find it empty.
-  async function loadDeleted(publicScope = publicMode) {
+  async function loadDeleted(publicScope = publicNow.current) {
     const list = tripId ? await post<DeletedNote[]>('/trip', { action: 'deleted', trip_id: tripId }).catch(() => [])
       : await invoke<DeletedNote[]>(`/deleted?library=${publicScope ? 'public' : 'private'}`);
     setDeletedNotes(Array.isArray(list) ? list.map(deletedTitle) : []);
@@ -1134,12 +1386,13 @@ function App() {
   }
   async function openBin() {
     if (!await discard()) return;
-    slideContent('forward'); setSelectedFolderId(null); setNote(null); setPreviewId(null); setDeletedRead(null); setBinOpen(true);
+    slideContent('forward'); setSelectedFolderId(null); clearNote(); setPreviewId(null); setDeletedRead(null);
+    setBinOpen(true);
     await loadDeleted();
   }
   async function recoverNote(item: DeletedNote) {
-    if (tripId) await post('/trip', { action: 'deleted_recover', trip_id: tripId, note_id: item.id });
-    else await post('/deleted', { action: 'recover', id: item.id });
+    if (tripId && !await tripWish('deleted_recover', tripId, item.id)) { await leave('/plugins/fieldnotes'); return; }
+    if (!tripId) await post('/deleted', { action: 'recover', id: item.id });
     await leaveDeleted(item); await load(); setStatus(t('Note recovered.', '笔记已恢复。'));
   }
   async function deletePermanently(item: DeletedNote) {
@@ -1159,7 +1412,9 @@ function App() {
       library && { label: t('Import Markdown or ZIP…', '导入 Markdown 或 ZIP…'), icon: 'import',
         run: () => pickImport(selectedFolderId, false) },
       library && { label: t('Import a Folder…', '导入文件夹…'), icon: 'import', run: () => pickImport(selectedFolderId, true) },
-      tripId && canEditTrip && { label: t('New Note for This Trip', '为这次旅行新建笔记'), icon: 'note-plus', run: () => createForCurrentTrip() },
+      tripId && canEditTrip && { label: t('New Note for This Trip', '为这次旅行新建笔记'), icon: 'note-plus',
+        run: () => openLibraryFor('begin_note') },
+      tripId && canEditTrip && { label: t('Add from Library…', '从图书馆添加…'), icon: 'library', run: () => openLibraryFor('begin_library') },
       library && reading && note.can_edit && { label: t('Edit', '编辑'), icon: 'edit', run: edit },
       tripId && canEditTrip && reading && note.mode === 'snapshot' && { label: t('Edit Snapshot', '编辑快照'), icon: 'edit', run: edit },
       ((library && reading && note.can_edit) || (tripId && canEditTrip && reading && note.mode === 'snapshot'))
@@ -1185,12 +1440,11 @@ function App() {
     const item = tripId ? listed : note && listed.id === note.id ? note : await invoke<Note>(`/note?id=${encodeURIComponent(listed.id)}`);
     const ids = referenceSourcesInMarkdown(item.content).filter(isNoteId);
     const known = item.id === note?.id ? referenceLinks : {};
-    const found = await Promise.all(ids.map(async (target) => [target,
-      known[target] ?? await resolveReference(target, tripId)] as const));
-    const titles = Object.fromEntries(found.flatMap(([target, link]) =>
-      link && !link.unavailable && link.title ? [[target, link.title]] : []));
+    const { found } = await resolveReferences(ids.filter((target) => !known[target]), tripId);
+    const titles = Object.fromEntries(Object.entries({ ...known, ...linksOf(found) }).flatMap(([target, link]) =>
+      !link.unavailable && link.title ? [[target, link.title]] : []));
     if (await copyText(noteMarkdown(item, titles))) setStatus(t('Copied as Markdown.', '已复制为 Markdown。'));
-    else setError(t('Couldn’t copy. Select the text and copy it instead.', '无法复制，请选中文字后手动复制。'));
+    else setError(couldNotCopy);
   }
   function pickImport(folderId: string | null, folder: boolean) {
     importTarget.current = folderId; (folder ? importFolder : importFiles).current?.click();
@@ -1205,11 +1459,20 @@ function App() {
     if (!entries.some((entry) => /\.(md|markdown)$/i.test(entry.path))) {
       setError(t('No Markdown notes to import.', '没有可导入的 Markdown 笔记。')); return;
     }
-    const result = await importNotes(entries, name, importTarget.current, {
-      folder: async (folderName, parentId) => (await post<Folder>('/folder', { action: 'create', name: folderName.slice(0, 80),
-        parent_id: parentId, visibility: scope })).id,
-      note: (fields) => post<Note>('/save', { ...fields, content: '', visibility: scope }),
-      write: async (item, content) => { await post<Note>('/save', { id: item.id, version: item.version, title: item.title, content }); },
+    const { visibility, folderId } = making(importTarget.current);
+    const before = new Set(folders.map((folder) => folder.id));
+    const result = await importNotes(entries, name, folderId, {
+      folder: async (folderName, parentId) => {
+        const label = folderName.slice(0, 80).trim(); let sent = false;
+        // A request refused while busy may already have made its folder, which is looked for before asking for another.
+        return (await whenIdle(async () => {
+          const made = sent && (await invoke<Folder[]>('/folders')).find((folder) => folder.parent_id === parentId
+            && folder.name === label && !before.has(folder.id));
+          sent = true;
+          return made || post<Folder>('/folder', { action: 'create', name: label, parent_id: parentId, visibility });
+        })).id;
+      },
+      note: (fields) => whenIdle(() => post<Note>('/save', { ...fields, visibility })),
       upload: async (file) => (await uploadAttachment(invoke, file)).source,
       progress: (done, total) => setStatus(t('Importing… {percent}%', '正在导入… {percent}%', { percent: Math.round(done / total * 100) })),
     });
@@ -1219,9 +1482,57 @@ function App() {
     if (result.skipped.length) setError(t('These could not be imported in full: {files}', '以下内容未能完整导入：{files}',
       { files: result.skipped.join(', ') }));
   }
-  async function startNote(folderId: string | null) {
+  async function startNote(chosen: string | null) {
     if (!await discard()) return;
-    setNote(null); setDraft({ ...empty, visibility: scope, folder_id: folderId }); setImageSources({}); setEditing(true);
+    const { visibility, folderId } = making(chosen);
+    await beginNote(await readDraft(), { ...empty, visibility, folder_id: folderId });
+  }
+  // A new note carries its id from the start: saved again after an answer that never came, or opened again, it is the same note.
+  function startDraft({ id, draft: fields, trip }: UnsavedNote) {
+    draftId.current = id; clearNote(); setDraft(fields); setDraftTrip(trip); setEditing(true);
+  }
+  // The new note this tab left unsaved, without the trip or folder it can no longer go to. That takes lists read just now: when one
+  // cannot be read, this fails and the note stays kept as it is.
+  async function readDraft(folderList?: Folder[], tripList?: Trip[]): Promise<UnsavedNote | null> {
+    const unsaved = await drafts.read();
+    if (!unsaved) return null;
+    let { trip } = unsaved; const { draft: fields } = unsaved;
+    if (trip && !(tripList ?? await invoke<Trip[]>('/trips')).some((item) => Number(item.id) === trip!.id)) trip = null;
+    if (trip?.folderId) {
+      const inTrip = await post<Folder[]>('/trip', { action: 'folders', trip_id: trip.id }).catch(() => null);
+      if (inTrip && !inTrip.some((item) => item.id === trip!.folderId)) trip = { ...trip, folderId: null };
+    }
+    const placed = !fields.folder_id || (folderList ?? await loadFolders()).some((item) => item.id === fields.folder_id);
+    return { ...unsaved, trip, draft: placed ? fields : { ...fields, folder_id: null } };
+  }
+  async function openDraft(unsaved: UnsavedNote) {
+    const inPublic = unsaved.draft.visibility === 'public';
+    // The page may have been left before the answer to its save came; whatever was typed after that is still unsaved.
+    const listed = (await load('', inPublic)).find((item) => item.id === unsaved.id);
+    const saved = listed && await invoke<Note>(`/note?id=${encodeURIComponent(listed.id)}`);
+    setPublicMode(inPublic); setSelectedFolderId(unsaved.draft.folder_id);
+    const { title, content } = unsaved.draft;
+    if (saved && JSON.stringify(draftOf(saved)) === JSON.stringify({ ...unsaved.draft, title: title.trim() })) {
+      await keepDraft(null); await choose(saved); return;
+    }
+    startDraft(unsaved);
+    // Only its own uploads are read before it is saved; a picture from another website waits as it did while it was written.
+    const item = { ...unsaved.draft, id: '' } as Note; requestedImages.current = new Set();
+    showImages(item.id, null, imageSourcesInMarkdown(content).filter((source) => source.startsWith('fieldnotes://asset/')));
+    void hydrateReferences(item, null);
+    setStatus(t('Your unsaved new note is back.', '已恢复还没保存的新笔记。'));
+  }
+  // Another new note never takes the place of one left unsaved without asking; a trip goes on with its own.
+  async function beginNote(unsaved: UnsavedNote | null, fields: Draft, trip: DraftTrip | null = null) {
+    if (unsaved) {
+      if ((trip && unsaved.trip?.id === trip.id) || !await confirm({ title: t('Unsaved Changes', '未保存的修改'), danger: true,
+        confirmLabel: t('Discard', '放弃'), message: t('The new note “{title}” is not saved yet. Discard it and start another one?',
+          '新笔记“{title}”还没有保存。要放弃它，另写一篇吗？', { title: unsaved.draft.title || t('Untitled', '无标题') }) })) {
+        await openDraft(unsaved); return;
+      }
+      await keepDraft(null);
+    }
+    startDraft({ id: randomId(), draft: fields, trip });
   }
   // Writing hides the comments; a trip's menu offers it only to the trip's editors, the library's to the note's.
   function startEditing(item: Note) {
@@ -1238,8 +1549,7 @@ function App() {
   async function backToLibrary() {
     if (!await discard()) return;
     const left = note;
-    setNote(null); setImageSources({}); setReferenceLinks({}); setEditing(false); setLinkedTrips([]); noteMembers.show(null);
-    setComments([]); setPendingQuote(null); setActiveThread(null);
+    clearNote();
     // The notes come back on the one just left, selected and previewed where it lives.
     if (left && !left.unavailable) {
       const listed = notes.find((item) => item.id === left.id);
@@ -1295,8 +1605,12 @@ function App() {
     const canCreate = (folderId: string | null) => tripId ? canEditTrip
       : !folderId || finder.folder(folderId)?.role === 'editor';
     const creating = (folderId: string | null): ContextMenuItem[] => canCreate(folderId) ? [
-      tripId ? { label: t('New Note for This Trip', '为这次旅行新建笔记'), icon: 'note-plus', onSelect: () => createForCurrentTrip(folderId) }
-        : { label: t('New Note', '新建笔记'), icon: 'note-plus', onSelect: () => void run(() => startNote(folderId)) },
+      ...(tripId ? [
+        { label: t('New Note for This Trip', '为这次旅行新建笔记'), icon: 'note-plus' as const,
+          onSelect: () => openLibraryFor('begin_note', folderId) },
+        { label: t('Add from Library…', '从图书馆添加…'), icon: 'library' as const,
+          onSelect: () => openLibraryFor('begin_library', folderId) }]
+        : [{ label: t('New Note', '新建笔记'), icon: 'note-plus' as const, onSelect: () => void run(() => startNote(folderId)) }]),
       { label: t('New Folder', '新建文件夹'), icon: 'folder-plus',
         onSelect: () => void run(() => startFolder(folderId), { silent: true }) }] : [];
     // Imports land where the menu was opened, so they live in a column's own menu rather than on every folder.
@@ -1350,6 +1664,9 @@ function App() {
         ...(folder.can_manage && !tripId ? [
           { label: t('Permissions', '权限'), icon: 'settings' as const,
             onSelect: () => void run(() => openFolderPermissions(folder)) }] : []),
+        ...(folder.can_manage && tripId && canEditTrip ? [
+          { label: t('Change Icon…', '更换图标…'), icon: 'edit' as const,
+            onSelect: () => void run(() => openFolderPermissions(folder), { silent: true }) }] : []),
         ...(folder.can_manage && (!tripId || canEditTrip) ? [
           { label: t('Delete', '删除'), icon: 'trash' as const, danger: true, onSelect: () => void run(() => deleteFolder(folder)) }] : []),
       ]);
@@ -1360,9 +1677,11 @@ function App() {
           { silent: true }) }))]);
   }
   const folderMemberEditor = () => <CollaboratorEditor state={folderMembers} busy={busy} t={t}
-    onSave={() => void run(saveFolderRoleChanges)} />;
+    onSave={() => void run(saveFolderRoleChanges)}
+    onRetry={() => void run(() => loadFolderCollaborators(permissionFolderId))} />;
   async function closeFolderPermissions() {
-    if (await discard()) setPermissionFolderId(null);
+    // A trip's folder has no people to change, so an open note there keeps its place.
+    if (tripId || await discard()) setPermissionFolderId(null);
   }
   useEffect(() => { closeFolderPermissionsRef.current = closeFolderPermissions; });
   useDismiss(sortOpen, sortRoot, () => setSortOpen(false), sortButton);
@@ -1384,6 +1703,8 @@ function App() {
     const timer = window.setTimeout(() => newFolderDialog.current?.querySelector<HTMLInputElement>('#new-folder-label')?.focus(), 0);
     return () => window.clearTimeout(timer);
   }, [newFolderSheet]);
+  const leaveAdding = () => { if (addingTo) page.leave(tripTab(addingTo.tripId)); setAddingTo(null); };
+  useDialogFocus(addingDialog, addingTo?.tripId, leaveAdding);
   useDialogFocus(grantDialog, grantGap?.target.id, () => setGrantGap(null));
   useDialogFocus(shareDialog, shareOpen && note?.id, () => void run(closeShare, { silent: true }), shareTrigger);
   useDialogFocus(historyDialog, historyOpen && note?.id, () => setHistoryOpen(false), historyTrigger);
@@ -1441,18 +1762,20 @@ function App() {
     && items.every((item) => item.from === (target?.id || null) || canMoveTo(item, target));
   async function moveItems(items: Drag[], targetId: string | null) {
     const moved = items.filter((item) => item.from !== targetId);
-    for (const item of moved) {
-      if (item.kind === 'note') await folderRequest('move_note', { note_id: item.id, folder_id: targetId });
-      else await folderRequest('move', { folder_id: item.id, parent_id: targetId });
-    }
-    if (moved.some((item) => item.kind === 'folder')) await loadFolders();
+    const { done, tell } = await each(moved, (item) => item.kind === 'note'
+      ? folderRequest('move_note', { note_id: item.id, folder_id: targetId })
+      : folderRequest('move', { folder_id: item.id, parent_id: targetId }));
+    if (done.some((item) => item.kind === 'folder')) await loadFolders();
+    tell();
+    if (!done.length) { await load(); return false; }
     const list = await load();
     // What moved stays chosen where it landed: its folder opens with the items selected, or the one note previewed.
     setSelectedFolderId(targetId); setPreviewId(null); setBinOpen(false);
-    const landed = moved.length === 1 && moved[0].kind === 'note' ? list.find((entry) => entry.id === moved[0].id) : undefined;
-    if (landed && !isPhone()) { setSelection([]); await previewNote(landed); } else setSelection(moved.map((item) => item.id));
-    setStatus(moved.length > 1 ? t('Moved {count} items.', '已移动 {count} 项。', { count: moved.length })
-      : moved[0]?.kind === 'folder' ? t('Folder moved.', '文件夹已移动。') : t('Moved to folder.', '已移动到文件夹。'));
+    const landed = done.length === 1 && done[0].kind === 'note' ? list.find((entry) => entry.id === done[0].id) : undefined;
+    if (landed && !isPhone()) { setSelection([]); await previewNote(landed); } else setSelection(done.map((item) => item.id));
+    setStatus(done.length > 1 ? t('Moved {count} items.', '已移动 {count} 项。', { count: done.length })
+      : done[0].kind === 'folder' ? t('Folder moved.', '文件夹已移动。') : t('Moved to folder.', '已移动到文件夹。'));
+    return true;
   }
   function canDrop(target: Folder | null) {
     return Boolean(dragged) && canMoveAll(dragged!, target);
@@ -1474,7 +1797,7 @@ function App() {
         const items = dragged; const allowed = canDrop(target); endDrag();
         if (!items || !allowed) return;
         void run(async () => {
-          await moveItems(items, target?.id || null);
+          if (!await moveItems(items, target?.id || null)) return;
           setLandedKey(key); window.setTimeout(() => setLandedKey((current) => current === key ? null : current), 650);
         });
       },
@@ -1483,7 +1806,7 @@ function App() {
   // The other library's tab takes a dragged note or folder there, as its visibility setting does.
   function libraryDropProps(visibility: 'private' | 'public') {
     const key = `library-${visibility}`;
-    const allowed = () => dragged?.length === 1 && !tripId && visibility !== scope;
+    const allowed = () => dragged?.length === 1 && !tripId && visibility !== (publicMode ? 'public' : 'private');
     const over = (event: React.DragEvent<HTMLElement>) => {
       if (!allowed()) return;
       event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDropTarget(key);
@@ -1503,16 +1826,10 @@ function App() {
     + `${dragged?.some((item) => item.id === key) ? ' is-dragging' : ''}`;
 
   const newFolderForm = <form className="trek-stack fn-folder-form"
-    onSubmit={(event) => { event.preventDefault(); void run(createFolder); }}>
+    onSubmit={(event) => { event.preventDefault(); void run(createFolder, { key: 'new-folder' }); }}>
     <div className="fn-folder-create-fields">
-      <div className="fn-folder-icon-input">
-        <label className="fn-visually-hidden" htmlFor="new-folder-icon">{t('Icon', '图标')}</label>
-        <input id="new-folder-icon" className="trek-input fn-emoji-input" maxLength={8} autoComplete="off" aria-label={t('Icon', '图标')}
-          aria-describedby="new-folder-icon-help" placeholder="" value={newFolderIcon}
-          onChange={(event) => { setNewFolderIconTouched(true); setNewFolderIcon(event.target.value); }} />
-        <small id="new-folder-icon-help" className="fn-folder-icon-help trek-muted">
-          {t('Supports ≤8 characters and emoji', '支持≤8个字符和 emoji')}</small>
-      </div>
+      <IconPicker folder id="new-folder-icon" icon={newFolderIcon || null} t={t}
+        onChange={(icon) => { setNewFolderIconTouched(true); setNewFolderIcon(icon ?? ''); }} />
       <div>
         <label className="fn-visually-hidden" htmlFor="new-folder-label">{t('Folder name', '文件夹名称')}</label>
         <input id="new-folder-label" className="trek-input" dir="auto" maxLength={80} autoComplete="off"
@@ -1540,7 +1857,8 @@ function App() {
     </div>}
   </div>;
   const previewListed = previewId ? notes.find((item) => item.id === previewId) : undefined;
-  const previewed = previewListed && previewRead?.id === previewListed.id ? { ...previewListed, ...previewRead } : previewListed;
+  // A trip lists its notes whole, so its preview follows the list; the library's shows what was read for it.
+  const previewed = !tripId && previewListed && previewRead?.id === previewListed.id ? { ...previewListed, ...previewRead } : previewListed;
   // How a trip holds a note: following the original, or as its own copy.
   const noteMode = (mode: 'live' | 'snapshot') => <span className={`trek-chip fn-note-mode fn-note-mode--${mode}`}>
     {mode === 'live' ? t('Live reference', '实时引用') : t('Snapshot', '快照')}</span>;
@@ -1612,7 +1930,8 @@ function App() {
     {/* Recently deleted has nothing to sort or create, so those stay in place but dimmed: the toolbar never shifts. */}
     {sortMenu}
     <IconButton label={t('Refresh', '刷新')} icon="refresh" className="fn-refresh" disabled={slow}
-      onClick={() => void run(async () => { await loadFolders(); await load(); }, { key: 'refresh' })} />
+      onClick={() => void run(async () => { if (!opened.current) await openPage(); else { await loadFolders(); await load(); } },
+        { key: 'refresh' })} />
     {(!tripId || canEditTrip) && <div ref={newFolderRoot} className="fn-new-folder">
       <IconButton label={t('New Folder', '新建文件夹')} icon="folder-plus" aria-expanded={newFolderOpen} disabled={binOpen}
         onClick={toggleNewFolder} />
@@ -1624,9 +1943,11 @@ function App() {
       onClick={() => void run(() => startNote(openFolder?.role === 'editor' ? openFolder.id : null), { key: 'new-note' })} />}
     {/* A trip's note is written in the library, which keeps its original, and comes back here linked to the open folder. */}
     {tripId && canEditTrip && <IconButton label={t('New Note for This Trip', '为这次旅行新建笔记')} icon="note-plus"
-      className="fn-new-note" disabled={slow || binOpen} onClick={() => createForCurrentTrip(openFolder?.id ?? null)} />}
+      className="fn-new-note" disabled={slow || binOpen} onClick={() => openLibraryFor('begin_note', openFolder?.id ?? null)} />}
+    {tripId && canEditTrip && <IconButton label={t('Add from Library…', '从图书馆添加…')} icon="library" className="fn-add-from-library"
+      disabled={slow || binOpen} onClick={() => openLibraryFor('begin_library', openFolder?.id ?? null)} />}
     {tripId && <IconButton label={t('Open Fieldnotes Library', '打开 Fieldnotes 图书馆')} icon="open"
-      onClick={() => trek.navigate('/plugins/fieldnotes')} />}
+      onClick={() => page.leave('/plugins/fieldnotes')} />}
     {/* Search sits at the toolbar's trailing end, after the actions, as Apple places it; a phone gives it a line of its own. */}
     <form className="fn-search fn-finder-search" onSubmit={(event) => { event.preventDefault(); void run(async () => {
       setPreviewId(null); setBinOpen(false); await load(); }); }}>
@@ -1645,7 +1966,8 @@ function App() {
     <span className="fn-preview-folder-glyph" aria-hidden="true"><Icon name="note" /></span>
     <h2>{t('{count} Items', '{count} 项', { count: selection.length })}</h2>
     <ul className="fn-preview-selection-list">{selection.slice(0, 6).map((id) => <li key={id}>
-      {finder.folder(id) ? <Icon name="folder" /> : noteGlyph(notes.find((entry) => entry.id === id) ?? {})}<bdi>{nameOf(id)}</bdi></li>)}
+      {finder.folder(id) ? folderGlyph(finder.folder(id)!)
+        : noteGlyph(notes.find((entry) => entry.id === id) ?? {})}<bdi>{nameOf(id)}</bdi></li>)}
       {selection.length > 6
         && <li className="trek-muted">{t('and {count} more', '还有 {count} 项', { count: selection.length - 6 })}</li>}</ul>
     <div className="fn-preview-actions">
@@ -1674,7 +1996,7 @@ function App() {
         onReference={follow} />
     </div>
   </article> : openFolder ? <div className="fn-preview fn-preview-folder">
-    <span className="fn-preview-folder-glyph" aria-hidden="true">{openFolder.icon || <Icon name="folder" />}</span>
+    <span className="fn-preview-folder-glyph" aria-hidden="true">{folderGlyph(openFolder)}</span>
     <h2><bdi>{openFolder.name}</bdi></h2>
     {!tripId && <p className="fn-preview-meta trek-muted">
       {openFolder.visibility === 'public' ? t('Public folder', '公有文件夹') : t('Private folder', '私有文件夹')}
@@ -1720,7 +2042,7 @@ function App() {
       <p>{unavailableHint}</p>
       {canEditTrip && <button type="button" className="trek-btn trek-btn--danger" disabled={busy}
         onClick={() => void run(() => removeFromTrip())}><Icon name="trash" />{t('Remove from Trip', '从旅行移除')}</button>}
-    </> : editing && note && !createTripId ? <CollabEditor noteId={note.id} locale={context?.locale}
+    </> : editing && note ? <CollabEditor noteId={note.id} locale={context?.locale}
       invoke={tripId ? tripInvoke : invoke} t={t} sessionRef={collab} onSaved={() => setStatus(t('All changes saved', '已自动保存'))}
       onTrouble={setCollabTrouble}
       connecting={<>
@@ -1738,19 +2060,21 @@ function App() {
           }}
           onReference={follow} onImageFiles={addImages} t={t}
           tripPdfs={tripId ? tripPdfs : undefined} onTripPdf={addTripPdf} tripObjects={tripObjects} onTrekObject={addTrekObject}
-          collab={session.editorExtensions()} />
+          onStyled={fetchPreview} onUntitled={askTitle} collab={session.editorExtensions()} />
         {linkGaps.filter((gap) => !dismissedGaps.includes(gap.target.id)).map((gap) => <LinkGapNotice key={gap.target.id}
           gap={gap} locale={context?.locale} t={t} onShare={() => setGrantGap(gap)}
           onDismiss={() => setDismissedGaps((current) => [...current, gap.target.id])} />)}
       </>}
       onDone={() => run(async () => {
-        setEditing(false);
+        // Asked while the text is still on the page; its session ends with the editor.
+        if (!await discard()) return;
+        collab.current = null; setEditing(false);
         if (tripId) await openReference(note.id); else { await choose({ id: note.id } as Note); await load(); }
       }, { silent: true })} />
-    : editing ? <form onSubmit={(event) => { event.preventDefault(); void run(save); }}>
+    : editing ? <form onSubmit={(event) => { event.preventDefault(); void run(submit); }}>
       <fieldset disabled={busy} className="trek-stack fn-writer">
-        {createTripId && <div className="fn-trip-create-context">
-          <strong>{t('New Note for This Trip', '为这次旅行新建笔记')}</strong><span className="trek-muted">{createTripTitle}</span>
+        {createTrip && <div className="fn-trip-create-context">
+          <strong>{t('New Note for This Trip', '为这次旅行新建笔记')}</strong><span className="trek-muted">{createTrip.title}</span>
           <p className="trek-muted">{t('The private original stays in your library and is shared live with this trip.',
             '私人原文会保存在你的图书馆，并以实时引用绑定到这次旅行。')}</p>
         </div>}
@@ -1762,13 +2086,15 @@ function App() {
         <label id="content-label" className="fn-visually-hidden" htmlFor="content-editor">Markdown</label>
         <MarkdownEditor value={draft.content} imageSources={imageSources} references={referenceLinks} links={noteLinks}
           linkText={linkText} onChange={(value) => { update('content', value); hydrateNewReferences(value); }}
-          onReference={follow} onImageFiles={addImages} t={t} />
+          onReference={follow} onImageFiles={addImages} onStyled={fetchPreview} onUntitled={askTitle} t={t} />
         <WritingStats markdown={draft.content} locale={context?.locale} t={t} />
         <textarea id="content" className="fn-editor-source" maxLength={maxContentChars} aria-hidden="true" tabIndex={-1}
           value={draft.content} onChange={(event) => update('content', event.target.value)} />
+        {dirty && unkept && <p className="fn-draft-unkept" role="status">
+          {t('This new note can’t be kept while you are away. Save it before you leave.', '这篇新笔记没能暂存，离开前请先保存。')}</p>}
         <div className="trek-cluster">
           <button className="trek-btn trek-btn--primary">
-            {createTripId ? t('Save and Add to Trip', '保存并添加到旅行') : t('Save Note', '保存笔记')}</button>
+            {createTrip ? t('Save and Add to Trip', '保存并添加到旅行') : t('Save Note', '保存笔记')}</button>
           <button type="button" className="trek-btn trek-btn--ghost" onClick={() => void run(cancelEditing)}>{t('Cancel', '取消')}</button>
         </div>
       </fieldset>
@@ -1813,7 +2139,9 @@ function App() {
         <QuoteButton article={noteArticle} label={t('Comment', '评论')} onQuote={quote} />
       </div> : <Markdown content={note.content} imageSources={imageSources} references={referenceLinks} linkText={linkText}
         onReference={follow} reveal={pendingHeading} articleRef={noteArticle} />}
-      {backlinks.length + mentions.length > 0 && <Backlinks items={backlinks} mentions={mentions} busy={busy}
+      {!backlinks ? <section className="fn-backlinks"><h3 className="fn-backlinks-title">{t('Linked mentions', '反向链接')}</h3>
+        <Unread t={t} onRetry={() => void run(() => loadBacklinks(note))} /></section>
+        : backlinks.length + mentions.length > 0 && <Backlinks items={backlinks} mentions={mentions} busy={busy}
         unavailable={linkText.unavailable} onOpen={follow} onLink={(item) => void run(() => linkMentions(item))} t={t} />}
     </>}
   </section>;
@@ -1834,15 +2162,13 @@ function App() {
     </header>
     {error && <div className="fn-error" role="alert">{error}</div>}
     {!tripId && !note && !editing && <div className="fn-scope-switcher" role="tablist" aria-label={t('Library scope', '图书馆范围')}
-      data-scope={(scopeTarget ?? publicMode) ? 'public' : 'private'}>
+      data-scope={showsPublic ? 'public' : 'private'}>
       <span className="fn-scope-indicator" aria-hidden="true" />
-      <button type="button" role="tab" aria-selected={!(scopeTarget ?? publicMode)}
+      <button type="button" role="tab" aria-selected={!showsPublic}
         className={`fn-scope-tab${dragClass('library-private')}`}
-        disabled={slow} {...libraryDropProps('private')}
-        onClick={() => void run(() => switchLibrary(false), { key: 'library' })}>{t('Private Library', '私人图书馆')}</button>
-      <button type="button" role="tab" aria-selected={scopeTarget ?? publicMode} className={`fn-scope-tab${dragClass('library-public')}`}
-        disabled={slow} {...libraryDropProps('public')}
-        onClick={() => void run(() => switchLibrary(true), { key: 'library' })}>{t('Public Library', '公开图书馆')}</button>
+        {...libraryDropProps('private')} onClick={() => chooseLibrary(false)}>{t('Private Library', '私人图书馆')}</button>
+      <button type="button" role="tab" aria-selected={showsPublic} className={`fn-scope-tab${dragClass('library-public')}`}
+        {...libraryDropProps('public')} onClick={() => chooseLibrary(true)}>{t('Public Library', '公开图书馆')}</button>
     </div>}
     {note || editing ? <div className="fn-layout fn-layout-reader" data-tree={drawers.tree || undefined}
       data-side={(sideDocked && (commentsOpen || (outlineOpen && noteHeadings.length >= 2))) || undefined} aria-busy={busy}>
@@ -1926,18 +2252,18 @@ function App() {
         onMove={(folderId) => { const items = moving; setMoving(null); void run(() => moveItems(items, folderId)); }} t={t} />
     </Modal>}</Presence>
     <Presence>{permissionFolder && <Modal dialog={permissionModal} titleId="folder-permission-title"
-      eyebrow={t('Folder Permissions', '文件夹权限')}
+      eyebrow={tripId ? t('Icon', '图标') : t('Folder Permissions', '文件夹权限')}
       title={permissionFolder.name} t={t} onClose={() => void closeFolderPermissions()}>
       <div className="fn-modal-folder-settings">
         <FolderSettings folder={permissionFolder} idPrefix="modal-folder" t={t} {...folderSettingsActions(permissionFolder)} />
       </div>
-      <section className="fn-modal-section" aria-labelledby="folder-members-title">
+      {!tripId && <section className="fn-modal-section" aria-labelledby="folder-members-title">
         <div className="fn-modal-section-heading">
           <h3 id="folder-members-title">{t('People with access', '可访问成员')}</h3>
           <p className="trek-muted">{t('Choose who can see this folder.', '选择可以查看此文件夹的成员。')}</p>
         </div>
         {folderMemberEditor()}
-      </section>
+      </section>}
     </Modal>}</Presence>
     <Presence>{historyOpen && note && (tripId ? note.mode === 'snapshot' : note.can_edit) && <Modal dialog={historyDialog}
       titleId="history-title" eyebrow={t('Version History', '版本历史')} title={note.title} className="fn-history-modal" t={t}
@@ -1945,7 +2271,7 @@ function App() {
       <HistoryView noteId={note.id} current={note} invoke={tripId ? tripInvoke : invoke} locale={context?.locale} t={t} busy={busy}
         onRestore={(version) => void run(() => restoreVersion(version))}
         render={(content, versionId) => <VersionText key={versionId || 'current'} content={content} linkText={linkText}
-          load={(text) => versionAssets(text, versionId)} />} />
+          reload={reloadVersion} load={(text) => versionAssets(text, versionId)} />} />
     </Modal>}</Presence>
     <Presence>{shareOpen && note && !tripId && <Modal dialog={shareDialog} titleId="share-title" eyebrow={t('Sharing', '共享')}
       title={note.title} className="fn-share-modal" t={t} onClose={() => void run(closeShare, { silent: true })}>
@@ -1965,12 +2291,14 @@ function App() {
           <h3 id="collaborators-heading">{t('Collaborators', '协作者')}</h3>
           <p className="trek-muted">{t('Who can open or edit this note', '可以查看或编辑这篇笔记的成员')}</p>
         </div>
-        <CollaboratorEditor state={noteMembers} busy={busy} t={t} onSave={() => void run(saveRoleChanges)} />
+        <CollaboratorEditor state={noteMembers} busy={busy} t={t} onSave={() => void run(saveRoleChanges)}
+          onRetry={() => void run(() => loadCollaborators(note))} />
       </section>}
-      {linkedTrips.length > 0 && <section className="fn-modal-section fn-linked-trips"
+      {(!linkedTrips || linkedTrips.length > 0) && <section className="fn-modal-section fn-linked-trips"
         aria-labelledby="linked-trips-heading">
         <div className="fn-modal-section-heading"><h3 id="linked-trips-heading">{t('In trips', '已加入旅行')}</h3></div>
-        <ul className="fn-linked-trip-list">{linkedTrips.map((trip) => <li key={trip.id}>
+        {!linkedTrips ? <Unread t={t} onRetry={() => void run(() => loadLinkedTrips(note))} />
+        : <ul className="fn-linked-trip-list">{linkedTrips.map((trip) => <li key={trip.id}>
           <button type="button" className="fn-linked-trip-open" title={t('Open in Trip Fieldnotes', '在 Trip Fieldnotes 中打开')}
             onClick={() => void run(() => openLinkedTrip(trip))}><span>{trip.title}</span>
             {trip.mode ? noteMode(trip.mode) : <span />}<Icon name="chevron-right" /></button>
@@ -1980,7 +2308,7 @@ function App() {
             aria-label={t('Remove from {trip}', '从{trip}移除', { trip: trip.title })}
             title={t('Remove from {trip}', '从{trip}移除', { trip: trip.title })}
             onClick={() => void run(() => removeLinkedTrip(trip))}><Icon name="trash" /></button>}
-        </li>)}</ul>
+        </li>)}</ul>}
       </section>}
       <section className="fn-modal-section fn-trip-actions" aria-labelledby="bring-trip-heading">
         <div className="fn-modal-section-heading">
@@ -2009,6 +2337,12 @@ function App() {
           </button>
         </fieldset>
       </section>
+    </Modal>}</Presence>
+    <Presence>{addingTo && <Modal dialog={addingDialog} titleId="library-picker-title" eyebrow={addingTo.title}
+      title={t('Add from Library', '从图书馆添加')} t={t} onClose={leaveAdding}>
+      <LibraryPicker t={t} onClose={leaveAdding} onAdd={(additions) => addToTrip(addingTo, additions)}
+        findNotes={(q) => invoke<{ notes: LibraryNote[]; has_more: boolean }>(`/trip-library?${new URLSearchParams(
+          { trip_id: String(addingTo.tripId), q })}`)} />
     </Modal>}</Presence>
     <Presence>{grantGap && <LinkGrantDialog gap={grantGap} dialog={grantDialog} busy={busy} t={t}
       onCancel={() => setGrantGap(null)}
@@ -2143,8 +2477,8 @@ function Presence({ children }: { children: React.ReactNode }) {
 }
 
 // Asks before acting, in the plugin's own window rather than the browser's, above any window already open. Escape or a press
-// outside cancels; a dangerous action starts on Cancel, so Enter alone never deletes. Keys stop here while it is open, so the
-// window beneath does not take them too; once answered it leaves inert and lets them through.
+// outside cancels, and Enter alone never deletes. Keys stop here while it is open, so the window beneath does not take them too;
+// once answered it leaves inert and lets them through.
 function ConfirmDialog({ request, t, onAnswer }: { request: ConfirmRequest; t: Translate; onAnswer: (answer: boolean) => void }) {
   const dialog = useRef<HTMLElement>(null);
   const pressed = useRef(false);
@@ -2212,22 +2546,16 @@ function Modal({ dialog, titleId, eyebrow, title, className, sheet = true, t, on
   </div>;
 }
 
-// Icon and visibility of one owned folder, in its permissions dialog.
-function FolderSettings({ folder, idPrefix, t, onIconDraft, onIcon, onVisibility }: {
-  folder: Folder; idPrefix: string; t: Translate;
-  onIconDraft: (icon: string) => void; onIcon: (icon: string) => void; onVisibility: (visibility: string) => void;
+// Icon and visibility of one folder, in its settings window; a trip's folder has only the icon, so its choices start open.
+function FolderSettings({ folder, idPrefix, t, onIcon, onVisibility }: {
+  folder: Folder; idPrefix: string; t: Translate; onIcon: (icon: string | null) => void; onVisibility?: (visibility: string) => void;
 }) {
   return <>
     <div className="fn-setting-field">
-      <label className="trek-label" htmlFor={`${idPrefix}-icon`}>{t('Icon', '图标')}</label>
-      <div className="fn-icon-field">
-        <input id={`${idPrefix}-icon`} className="trek-input fn-emoji-input" maxLength={8} value={folder.icon || ''}
-          aria-describedby={`${idPrefix}-icon-help`} onBlur={(event) => onIcon(event.target.value)}
-          onChange={(event) => onIconDraft(event.target.value)} />
-        <small id={`${idPrefix}-icon-help`} className="trek-muted">{t('Supports ≤8 characters and emoji', '支持≤8个字符和 emoji')}</small>
-      </div>
+      {onVisibility && <label className="trek-label" htmlFor={`${idPrefix}-icon`}>{t('Icon', '图标')}</label>}
+      <IconPicker folder id={`${idPrefix}-icon`} icon={folder.icon || null} onChange={onIcon} startOpen={!onVisibility} t={t} />
     </div>
-    <div className="fn-setting-field">
+    {onVisibility && <div className="fn-setting-field">
       <label className="trek-label" htmlFor={`${idPrefix}-visibility`}>{t('Visibility', '可见范围')}</label>
       <select id={`${idPrefix}-visibility`} className="trek-select" value={folder.visibility}
         aria-describedby={`${idPrefix}-visibility-hint`} onChange={(event) => onVisibility(event.target.value)}>
@@ -2235,8 +2563,18 @@ function FolderSettings({ folder, idPrefix, t, onIconDraft, onIcon, onVisibility
       </select>
       <small id={`${idPrefix}-visibility-hint`} className="trek-muted">{t('Everything in it that you own moves to that library too.',
         '其中属于你的内容也会一起移到对应的图书馆。')}</small>
-    </div>
+    </div>}
   </>;
+}
+
+// Scrolls a note opened again to where it was, once more for every picture that loads and moves it, until its reader scrolls.
+function scrollBack(y: number) {
+  if (!y) return;
+  const hold = new AbortController(); const { signal } = hold;
+  const back = () => window.scrollTo(0, y);
+  window.requestAnimationFrame(back); document.addEventListener('load', back, { capture: true, signal });
+  for (const own of ['wheel', 'touchstart', 'pointerdown', 'keydown']) window.addEventListener(own, () => hold.abort(), { signal });
+  window.setTimeout(() => hold.abort(), 3000);
 }
 
 // A note link may carry `#heading`; HEADING_LINK points into the note the link sits in.
@@ -2245,22 +2583,25 @@ function openHref(href: string, onReference: (id: string, heading?: string) => v
   if (note) onReference(note[1], note[2] ? decodeURIComponent(note[2]) : '');
   else if (href.startsWith(HEADING_LINK)) onHeading?.(decodeURIComponent(href.slice(HEADING_LINK.length)));
   else if (/^https?:\/\//i.test(href)) trek.openExternal(new URL(href).href);
-  else if (trekPath(href)) trek.navigate(trekPath(href)!);
+  else if (trekPath(href)) page.leave(trekPath(href)!);
 }
 
 function MarkdownEditor({ value, imageSources = {}, references = {}, links, linkText, onChange, onReference, onImageFiles, tripPdfs,
-  onTripPdf, tripObjects, onTrekObject, t, collab }: {
+  onTripPdf, tripObjects, onTrekObject, onStyled, onUntitled, t, collab }: {
   value: string; imageSources?: ImageSources; references?: ReferenceLinks; links?: NoteLinks; linkText?: LinkText;
   onChange: (value: string) => void; onReference: (id: string, heading?: string) => void;
   onImageFiles: (files: File[], insert: (markdown: string) => void) => void; tripPdfs?: TripPdf[];
   onTripPdf?: (pdf: TripPdf, insert: (markdown: string) => void) => void; tripObjects?: TrekObject[];
-  onTrekObject?: (card: TrekObject) => void; t: Translate; collab?: Extension[];
+  onTrekObject?: (card: TrekObject) => void; onStyled: (url: string) => Promise<LinkPreview | null>; onUntitled: () => void;
+  t: Translate; collab?: Extension[];
 }) {
   const host = useRef<HTMLDivElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const editor = useRef<ReturnType<typeof createLiveEditor> | null>(null);
-  const handlers = useRef({ onChange, onReference, onImageFiles, t, links, tripPdfs, onTripPdf, tripObjects, onTrekObject });
-  handlers.current = { onChange, onReference, onImageFiles, t, links, tripPdfs, onTripPdf, tripObjects, onTrekObject };
+  const handlers = useRef({ onChange, onReference, onImageFiles, t, links, tripPdfs, onTripPdf, tripObjects, onTrekObject,
+    onStyled, onUntitled });
+  handlers.current = { onChange, onReference, onImageFiles, t, links, tripPdfs, onTripPdf, tripObjects, onTrekObject, onStyled,
+    onUntitled };
   const insert = (markdown: string) => editor.current?.insertImage(markdown);
   const addFiles = (files: File[]) => handlers.current.onImageFiles(files, insert);
   useEffect(() => {
@@ -2271,6 +2612,7 @@ function MarkdownEditor({ value, imageSources = {}, references = {}, links, link
       },
       tripPdfs: () => handlers.current.tripPdfs || [], onTripPdf: (pdf) => handlers.current.onTripPdf?.(pdf, insert),
       tripObjects: () => handlers.current.tripObjects || [], onTrekObject: (card) => handlers.current.onTrekObject?.(card),
+      onStyled: (url) => handlers.current.onStyled(url), onUntitled: () => handlers.current.onUntitled(),
       t: (en, zh, vars) => handlers.current.t(en, zh, vars),
       onChange: (markdown) => handlers.current.onChange(markdown), onOpenLink: (href) => openHref(href, handlers.current.onReference),
       ...(links ? { searchNotes: (query: string, headings?: boolean) => handlers.current.links!.search(query, headings),
@@ -2349,14 +2691,16 @@ function NativeSelect(props: React.SelectHTMLAttributes<HTMLSelectElement>) {
 }
 
 // One version's text in the history window, with images and links resolved for it alone; its links do not navigate.
-function VersionText({ content, linkText, load }: { content: string; linkText: LinkText;
-  load: (content: string) => Promise<[ImageSources, ReferenceLinks]> }) {
+function VersionText({ content, linkText, reload, load }: { content: string; linkText: LinkText;
+  reload: React.MutableRefObject<() => void>; load: (content: string) => Promise<[ImageSources, ReferenceLinks]> }) {
+  const [attempt, setAttempt] = useState(0);
+  reload.current = () => setAttempt((count) => count + 1);
   const [assets, setAssets] = useState<[ImageSources, ReferenceLinks]>([{}, {}]);
   useEffect(() => {
     let alive = true;
     load(content).then((found) => { if (alive) setAssets(found); }, () => {});
     return () => { alive = false; };
-  }, [content]);
+  }, [content, attempt]);
   return <Markdown content={content} imageSources={assets[0]} references={assets[1]} linkText={linkText} onReference={() => {}} />;
 }
 
@@ -2372,6 +2716,12 @@ function Markdown({ content, imageSources = {}, references = {}, linkText, onRef
     if (!article.current) return;
     renderMarkdownInto(article.current, content, imageSources, references, linkText); onRendered?.();
     if (reveal?.current && revealHeading(article.current, reveal.current)) reveal.current = '';
+    // A table wider than the page scrolls by itself, and the keyboard reaches it only while it does (not for a rounded pixel).
+    const observer = new ResizeObserver(() => article.current?.querySelectorAll('table').forEach((table) => {
+      if (table.scrollWidth > table.clientWidth + 1) table.tabIndex = 0; else table.removeAttribute('tabindex');
+    }));
+    observer.observe(article.current);
+    return () => observer.disconnect();
   }, [content, imageSources, references, linkText?.unavailable]);
   return <article ref={(node) => { article.current = node; if (articleRef) articleRef.current = node; }} className="fn-markdown"
     onClick={(event) => {
@@ -2382,4 +2732,4 @@ function Markdown({ content, imageSources = {}, references = {}, linkText, onRef
     }} />;
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+createRoot(document.getElementById('root')!).render(<Page />);

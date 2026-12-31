@@ -8,6 +8,8 @@ import * as worker from 'pdfjs-dist/build/pdf.worker.mjs';
 // that the build writes under pdf-data/ (script loads are the one way the frame may read them).
 (globalThis as { pdfjsWorker?: unknown }).pdfjsWorker = worker;
 
+// pdf-data/ changes only with pdf.js, so it is asked for under the same version.
+const version = new URL((document.currentScript as HTMLScriptElement).src).search;
 const loaded = new Map<string, Promise<Uint8Array>>();
 const waiting = new Map<string, (base64: string) => void>();
 (window as { fieldnotesPdfData?: unknown }).fieldnotesPdfData = (name: string, base64: string) => waiting.get(name)?.(base64);
@@ -20,7 +22,7 @@ function dataFile(name: string) {
     const done = () => { waiting.delete(name); script.remove(); };
     waiting.set(name, (base64) => { done(); resolve(Uint8Array.from(atob(base64), (char) => char.charCodeAt(0))); });
     script.onerror = () => { done(); loaded.delete(name); reject(new Error(`Unable to load ${name}`)); };
-    script.src = `pdf-data/${name}.js`;
+    script.src = `pdf-data/${name}.js${version}`;
     document.head.append(script);
   });
   loaded.set(name, promise);

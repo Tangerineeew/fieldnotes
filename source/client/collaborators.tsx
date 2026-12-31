@@ -24,14 +24,21 @@ export function useCollaborators() {
   const [items, setItems] = useState<Collaborator[]>([]);
   const [candidates, setCandidates] = useState<Person[]>([]);
   const [drafts, setDrafts] = useState<Record<string, Choice>>({});
+  const [state, setState] = useState<'reading' | 'read' | 'failed'>('reading');
   const current = (userId: number): Choice => items.find((item) => item.user_id === userId)?.role || 'none';
   const people = [...items.map((item) => item.user), ...candidates.filter((person) => !items.some((item) => item.user_id === person.id))];
   const changes = people.filter((person) => (drafts[String(person.id)] ?? current(person.id)) !== current(person.id))
     .map((person) => ({ user_id: person.id, role: drafts[String(person.id)] }));
   return {
-    people, current, drafts, setDrafts, changes,
+    people, current, drafts, setDrafts, changes, state,
+    // Shows who `read` finds. What another note or folder showed goes first, so nothing chosen for it can be saved here.
+    async load(read: () => Promise<{ collaborators: Collaborator[]; candidates: Person[] }>) {
+      this.show(null);
+      try { this.show(await read()); } catch { setState('failed'); }
+    },
     // `null` clears everything, for viewers who may not manage access.
     show(result: { collaborators: Collaborator[]; candidates: Person[] } | null) {
+      setState(result ? 'read' : 'reading');
       setItems((result?.collaborators || []).map((item) => ({ ...item, user: { ...item.user, id: item.user_id } })));
       setCandidates(result?.candidates || []); setDrafts({});
     },
@@ -40,10 +47,18 @@ export function useCollaborators() {
 export type Collaborators = ReturnType<typeof useCollaborators>;
 
 
-export function CollaboratorEditor({ state, busy, t, onSave }: {
-  state: Collaborators; busy: boolean; t: Translate; onSave: () => void;
+// Says that one part of the page could not be read, which is not the same as there being nothing, and reads it again.
+export function Unread({ t, onRetry }: { t: Translate; onRetry: () => void }) {
+  return <p className="fn-unread trek-muted" role="alert">{t('This could not be read.', '这部分没有读到。')}{' '}
+    <button type="button" className="fn-text-button" onClick={onRetry}>{t('Retry', '重试')}</button></p>;
+}
+
+export function CollaboratorEditor({ state, busy, t, onSave, onRetry }: {
+  state: Collaborators; busy: boolean; t: Translate; onSave: () => void; onRetry: () => void;
 }) {
   const pending = state.changes.length;
+  if (state.state === 'failed') return <Unread t={t} onRetry={onRetry} />;
+  if (state.state === 'reading') return <p className="trek-skeleton fn-person-empty" aria-hidden="true" />;
   if (!state.people.length) return <p className="trek-muted fn-person-empty">{t('No people available', '暂无可选成员')}</p>;
   return <>
     <ul className="fn-collaborator-list">{state.people.map((person) => {

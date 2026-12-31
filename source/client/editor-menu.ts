@@ -1,7 +1,8 @@
-import { Prec, type Extension } from '@codemirror/state';
+import { Prec, Transaction, type Extension } from '@codemirror/state';
 import { EditorView, ViewPlugin, keymap, type ViewUpdate } from '@codemirror/view';
 import { TREK_ICONS } from './trek-objects';
 import { ICON_PATHS, iconElement } from './icons';
+import { WEB } from './links';
 import { hangFrom } from './media';
 
 
@@ -14,13 +15,14 @@ export type MenuSource = {
   slash: () => MenuSection[];
   // What `[[` may link to, in sections; each item inserts its own link in place of the typed `[[query`.
   links?: (query: string, view: EditorView) => Promise<MenuSection[]>;
+  // What an address just pasted, alone or in a line of other text, may become, or null when there is nothing to offer.
+  paste?: (view: EditorView, pasted: string) => MenuSection[] | null;
   text: (kind: Kind) => { empty: string; footer: string; loading?: string };
 };
-export type Kind = 'slash' | 'context' | 'link';
+export type Kind = 'slash' | 'context' | 'link' | 'paste';
 
 // Line icons drawn on the same 24px grid and stroke as the rest of Fieldnotes; anything else is shown as a text glyph.
 const ICONS: Record<string, string> = {
-  image: 'M4.5 5.5h15v13h-15z M4.5 15.5l4-3.5 3.5 3 2.5-2 5 4 M9 10a1.4 1.4 0 1 0 0-.01',
   todo: 'M5 5h14v14H5z M8.5 12.2l2.4 2.4 4.6-5',
   bullet: 'M10 7h9 M10 12h9 M10 17h9 M5.5 7h.01 M5.5 12h.01 M5.5 17h.01',
   quote: 'M6 6v12 M10.5 8h8 M10.5 12h8 M10.5 16h5',
@@ -32,8 +34,9 @@ const ICONS: Record<string, string> = {
   paste: 'M8 5H6v15h12V5h-2 M9 3.5h6v3H9z',
   note: ICON_PATHS.note,
   embed: 'M4.5 5.5h15v13h-15z M8 9.5h8 M8 12.5h8 M8 15.5h5',
+  mention: WEB,
+  bookmark: 'M3.5 6.5h17v11h-17z M6.5 10h6 M6.5 13.5h4.5 M15 6.5v11',
   callout: 'M4.5 6.5h15v11h-15z M8 10.5h.01 M11 10.5h5.5 M8 14h8.5',
-  pdf: 'M7 3.5h7.5L18 7v13.5H7z M14.5 3.5V7H18 M10.5 17.5v-6h2a1.8 1.8 0 0 1 0 3.6h-2',
   ...TREK_ICONS,
 };
 // The ones that draw lines of text mirror in RTL, as the text they stand for does.
@@ -51,6 +54,14 @@ function rank(item: MenuItem, query: string) {
   return -1;
 }
 
+
+// The text of a paste that is one line with one web address in it.
+function pastedAddress(tr: Transaction) {
+  if (!tr.isUserEvent('input.paste')) return null;
+  let text = '';
+  tr.changes.iterChanges((_fromA, _toA, _fromB, _toB, inserted) => { text += inserted.toString(); });
+  return !text.includes('\n') && text.match(/https?:\/\//gi)?.length === 1 ? text : null;
+}
 
 function icon(doc: Document, item: MenuItem) {
   const path = ICONS[item.icon];
@@ -92,7 +103,15 @@ class MenuView {
 
   update(update: ViewUpdate) {
     const { state } = update; const head = state.selection.main.head;
+    if (this.kind === 'paste' && this.element) {
+      // It never takes a key but the arrows: any writing, or the caret moving on, leaves the link as pasted. A co-editor's change does not.
+      const own = (tr: Transaction) => tr.selection || (tr.docChanged && tr.annotation(Transaction.userEvent) !== undefined);
+      if (update.transactions.some(own)) this.close();
+      return;
+    }
     if (this.trigger === null) {
+      const pasted = this.source.paste && update.transactions.map(pastedAddress).find(Boolean);
+      if (pasted) { this.offer(pasted); return; }
       if (!update.docChanged || !update.transactions.some((tr) => tr.isUserEvent('input.type'))) return;
       // `[[trek:` opens the link menu already narrowed to the trip's items.
       const link = this.source.links && /\[\[(?:trek:)?$/.exec(state.sliceDoc(Math.max(0, head - 7), head));
@@ -130,6 +149,17 @@ class MenuView {
     this.render(query ? [{ items: matches }] : this.source.slash());
   }
 
+  // Opens under a pasted address with nothing chosen, so Enter keeps breaking the line. It waits for the measure to end: the paste
+  // may scroll the page in it, and the source may change the text.
+  offer(pasted: string) {
+    this.view.requestMeasure({ read: () => {}, write: () => queueMicrotask(() => {
+      const sections = this.view.dom.isConnected && this.source.paste!(this.view, pasted);
+      if (!sections) return;
+      const coords = this.view.coordsAtPos(this.view.state.selection.main.head);
+      this.open('paste', sections, coords?.left ?? 0, (coords?.bottom ?? 0) + 6, coords?.top ?? 0);
+    }) });
+  }
+
   // Asks for link targets once typing pauses; a slower answer to an older query never replaces a newer one.
   search(query: string) {
     const ticket = ++this.searches; const win = this.view.dom.ownerDocument.defaultView!;
@@ -150,7 +180,8 @@ class MenuView {
     this.kind = kind; this.trigger = trigger; this.query = '';
     this.element = doc.createElement('div');
     // The link menu is a slash-style listbox that searches notes instead of filtering blocks.
-    this.element.className = `fn-editor-menu fn-editor-menu--${kind === 'link' ? 'slash fn-editor-menu--link' : kind}`;
+    const look = kind === 'link' ? 'slash fn-editor-menu--link' : kind === 'paste' ? 'slash' : kind;
+    this.element.className = `fn-editor-menu fn-editor-menu--${look}`;
     this.element.setAttribute('role', kind === 'context' ? 'menu' : 'listbox');
     this.element.id = `fn-editor-menu-${Math.random().toString(36).slice(2)}`;
     doc.body.append(this.element);
@@ -158,7 +189,8 @@ class MenuView {
     this.render(sections);
     // The slash menu prefers opening below the caret, shrinking to fit, and flips only when little room is left below.
     // A context menu instead slides up as a whole, like native menus, so every item stays visible.
-    const { width, height } = this.element.getBoundingClientRect(); const win = doc.defaultView!;
+    // Measured without the opening animation's scale, which would leave the menu a few pixels short of its last line.
+    const { offsetWidth: width, offsetHeight: height } = this.element; const win = doc.defaultView!;
     const { left, side } = hangFrom({ left: x, right: x }, width, win);
     this.element.style.left = `${left}px`;
     if (kind === 'context') {
@@ -197,7 +229,7 @@ class MenuView {
       nodes.push(Object.assign(doc.createElement('div'), { className: 'fn-editor-menu-footer', textContent: footer }));
     element.replaceChildren(...nodes);
     // Typing filters toward a choice, so the slash menu pre-selects one; a pointer-opened menu waits for hover or arrows.
-    this.highlight(this.kind !== 'context' ? this.items.findIndex(actionable) : -1);
+    this.highlight(this.kind === 'slash' || this.kind === 'link' ? this.items.findIndex(actionable) : -1);
   }
 
   button(item: MenuItem, compact: boolean) {

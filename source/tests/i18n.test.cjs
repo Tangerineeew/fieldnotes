@@ -65,6 +65,9 @@ function usedKeys() {
     });
     visit(source, (node) => {
       if (ts.isParameter(node) && node.parent.name?.getText() === 'imageData' && node.initializer) add(node.initializer.text, node);
+      if (ts.isPropertyAssignment(node) && node.name.getText() === 'field' && ts.isStringLiteralLike(node.initializer)) {
+        add(node.initializer.text, node);
+      }
       const call = ts.isCallExpression(node) || ts.isNewExpression(node) ? node : null;
       if (!call?.arguments) return;
       const name = call.expression.getText();

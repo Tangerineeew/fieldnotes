@@ -1,6 +1,7 @@
 'use strict';
 
 const { UUID } = require('./common.cjs');
+const { linkPattern, wikilinkPattern } = require('../shared/links.cjs');
 
 // Search finds the notes that hold every word typed, and ranks them: a word in the title counts most, then one in a heading,
 // in a property or tag, and last in the text. A note found in its text brings the passage around the first hit.
@@ -11,8 +12,8 @@ const LEADING_ID = new RegExp(`^${UUID}`, 'i');
 
 // The text as a reader sees it, so link targets, image sources and note ids never match.
 const readable = (content) => String(content)
-  .replace(/!?\[\[([^\]|\n]+)(?:\|([^\]\n]*))?\]\]/g, (_match, target, label) => label || (LEADING_ID.test(target) ? '' : target))
-  .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/<[^>]+>/g, '');
+  .replace(new RegExp(`!?${wikilinkPattern.source}`, 'g'), (_match, target, label) => label || (LEADING_ID.test(target) ? '' : target))
+  .replace(linkPattern, '$1').replace(/<[^<>]+>/g, '');
 
 function snippetOf(text, term) {
   const at = text.toLocaleLowerCase().indexOf(term);

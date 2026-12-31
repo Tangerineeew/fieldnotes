@@ -2,23 +2,34 @@ import { EditorSelection, EditorState, Facet, RangeSetBuilder, StateEffect, Stat
   type Range } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, WidgetType, keymap, placeholder, type Command, type DecorationSet,
   type ViewUpdate } from '@codemirror/view';
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from '@codemirror/commands';
 import { LanguageSupport, ensureSyntaxTree, syntaxTree } from '@codemirror/language';
 import { markdown, markdownKeymap, markdownLanguage } from '@codemirror/lang-markdown';
+import { Autolink } from '@lezer/markdown';
 import type { SyntaxNode } from '@lezer/common';
-import { CALLOUT_LINE, HEADING_LINK, IMAGE_ERROR, REFERENCE_PATTERN, headingLabel, headingLineOf, headingsIn, isNoteId, linkLabel,
-  noteHref, renderMarkdownInto, splitTarget, type ImageSources, type LinkText, type ReferenceLinks } from './markdown';
+import { CALLOUT_LINE, HEADING_LINK, IMAGE_BLOCKED, IMAGE_ERROR, REFERENCE_PATTERN, headingLabel, headingLineOf, headingsIn, isNoteId,
+  linkLabel, linkText, noteHref, renderMarkdownInto, splitTarget, type ImageSources, type LinkText, type ReferenceLinks } from './markdown';
 import { attachmentFiles } from './images';
+import { bareAddress, isAddress, linkStyleOf, lookHint, previewKey, shortAddress, siteOf, type LinkPreview, type LinkStyle } from './links';
+import { blockedNotice } from './blocked';
+import { sharedText } from './share-text';
 import { tablesIn, type NoteTable } from './tables';
 import { isPdf, pdfView } from './pdf';
 import { editorMenu, type MenuItem, type MenuSection, type MenuSource } from './editor-menu';
 import { TREK_PREFIX, cardLines, isTrekTarget, trekChipHtml, trekRef, type TrekObject } from './trek-objects';
+import { imagePattern } from '../shared/links.cjs';
 import { maxContentBytes, maxContentChars } from '../shared/limits.json';
 import type { Translate } from './i18n';
 
 
 // `markdownLanguage` with the HTML in it parsed too. Only the language: the support around it also closes tags as they are typed.
-const noteLanguage = markdown({ base: markdownLanguage }).language;
+// A bare address ends where the reading view ends it (see `bareAddress`).
+const [bareLink] = Autolink.parseInline!;
+const noteLanguage = markdown({ base: markdownLanguage, extensions: { parseInline: [{ ...bareLink, parse(cx, next, pos) {
+  const at = pos - cx.offset; const rest = cx.text.slice(at);
+  if (!/^(?:https?:\/\/|www\.)/.test(rest)) return bareLink.parse(cx, next, pos);
+  return bareLink.parse(Object.create(cx, { text: { value: cx.text.slice(0, at) + bareAddress(rest) } }), next, pos);
+} }] } }).language;
 
 // Typora/MarkText-style live preview: the Markdown text is the only source of truth. Syntax marks are
 // decorations that stay visible (dimmed) around the caret and are hidden everywhere else.
@@ -30,17 +41,21 @@ export type TripPdf = { source: string; name: string; size: number };
 // `onImageFiles` receives pasted or dropped images and PDFs, and `onPickImage` asks for one (`pdf` for a PDF); the caller uploads
 // and calls `insertImage`. `tripPdfs` lists PDFs of the trip whose snapshot is being edited, and `onTripPdf` inserts one.
 // `searchNotes` lists what `[[` may link to; `onLinked` hears each link the menu inserts, so it shows its title at once.
-// `tripObjects` lists the places, bookings, days and stays of that trip, which `[[` also offers as cards; `onTrekObject` hears
-// each card inserted.
+// `tripObjects` lists that trip's items, which `[[` also offers as cards; `onTrekObject` hears
+// each card inserted. `onStyled` finds out about a page whose link was just given a look other than a plain link, and
+// `onUntitled` hears when that brought no title.
 export type LiveEditorOptions = { onChange: (markdown: string) => void; onOpenLink: (href: string) => void;
   onImageFiles?: (files: File[]) => void; searchNotes?: (query: string, headings?: boolean) => Promise<LinkTarget[]>;
   onLinked?: (target: LinkTarget) => void; tripPdfs?: () => TripPdf[]; onTripPdf?: (pdf: TripPdf) => void;
   tripObjects?: () => TrekObject[]; onTrekObject?: (card: TrekObject) => void;
+  onStyled?: (url: string) => Promise<LinkPreview | null>; onUntitled?: () => void;
   onPickImage?: (pdf?: boolean) => void; t: Translate; labelledBy?: string; collab?: Extension[] };
 
 export const setAssets = StateEffect.define<Assets>();
 // How widgets that swallow their own clicks (embedded notes) follow a link on Mod-click.
 const linkOpener = Facet.define<(href: string) => void, ((href: string) => void) | null>({ combine: (values) => values[0] ?? null });
+// Co-editing keeps its own undo history, which would join a change to whatever came just before it; calling this ends that step.
+export const undoBreak = Facet.define<() => void>();
 const setFocus = StateEffect.define<boolean>();
 const HEADING = /^ATXHeading([1-6])$/;
 const INLINE_STYLES: Record<string, [string, string]> = {
@@ -61,9 +76,9 @@ const focusField = StateField.define<boolean>({
 
 
 class ImageWidget extends WidgetType {
-  constructor(readonly src: string | undefined, readonly alt: string) { super(); }
+  constructor(readonly src: string | undefined, readonly alt: string, readonly source: string) { super(); }
 
-  eq(other: ImageWidget) { return other.src === this.src && other.alt === this.alt; }
+  eq(other: ImageWidget) { return other.src === this.src && other.alt === this.alt && other.source === this.source; }
 
   toDOM() {
     // Only resolved data URLs are rendered; the raw source is never requested from the editor.
@@ -75,6 +90,9 @@ class ImageWidget extends WidgetType {
       const image = document.createElement('img');
       image.className = 'fn-md-image'; image.src = this.src; image.alt = this.alt;
       return this.onOwnLine(image);
+    }
+    if (this.src?.startsWith(IMAGE_BLOCKED)) {
+      return this.onOwnLine(blockedNotice(document, this.src.slice(IMAGE_BLOCKED.length), this.source, true));
     }
     const chip = document.createElement('span');
     const failure = this.src?.startsWith(IMAGE_ERROR) ? this.src.slice(IMAGE_ERROR.length) : '';
@@ -177,10 +195,13 @@ class BlockWidget extends WidgetType {
     this.render(wrapper);
     wrapper.addEventListener('mousedown', (event) => {
       event.preventDefault();
+      if ((event.target as HTMLElement).closest('button')) return;
       const href = (event.target as HTMLElement).closest('a')?.getAttribute('href');
       if (href && (event.metaKey || event.ctrlKey)) { view.state.facet(linkOpener)?.(href); return; }
       view.dispatch({ selection: { anchor: view.posAtDOM(wrapper) } }); view.focus();
     });
+    // The press has already followed the link; the browser would open its address in a tab of its own as well.
+    wrapper.addEventListener('click', (event) => { if ((event.target as HTMLElement).closest('a')) event.preventDefault(); });
     return wrapper;
   }
 
@@ -208,6 +229,46 @@ class TableWidget extends BlockWidget {
       wrapper.dir = 'auto'; wrapper.append(letter, lead);
     }
     wrapper.append(table);
+  }
+}
+
+
+// A web link shown as a mention, or as a card on a line of its own. It follows only its own page's preview, so typing elsewhere,
+// or another link's preview arriving, leaves it as drawn.
+class LinkCardWidget extends BlockWidget {
+  constructor(source: string, assets: Assets, readonly preview: LinkPreview | undefined) { super(source.trim(), assets, 'fn-md-embed'); }
+
+  eq(other: LinkCardWidget) { return other.source === this.source && other.preview === this.preview; }
+}
+
+
+class MentionWidget extends WidgetType {
+  constructor(readonly source: string, readonly references: ReferenceLinks, readonly preview: LinkPreview | undefined) { super(); }
+
+  eq(other: MentionWidget) { return other.source === this.source && other.preview === this.preview; }
+
+  toDOM() {
+    const page = document.createElement('div'); renderMarkdownInto(page, this.source, {}, this.references);
+    const mention = document.createElement('span'); mention.className = 'fn-md-mention';
+    const link = page.querySelector('a');
+    // It is text being edited here: a click puts the caret in it, and Tab does not stop at it.
+    if (link) { link.tabIndex = -1; mention.append(page.querySelector('.fn-link-blocked, .fn-link-card, a')!); }
+    else mention.textContent = this.source;
+    return mention;
+  }
+}
+
+
+// A look written before its address, `[]( "bookmark")`, says what it waits for.
+class BlankLookWidget extends WidgetType {
+  constructor(readonly style: LinkStyle) { super(); }
+
+  eq(other: BlankLookWidget) { return other.style === this.style; }
+
+  toDOM() {
+    const hint = document.createElement('span');
+    hint.className = 'fn-md-blank-look'; hint.textContent = lookHint(this.style);
+    return hint;
   }
 }
 
@@ -271,6 +332,26 @@ const linkState = (assets: Assets, target: string) => {
   const { note } = splitTarget(target);
   return note ? assets.references[note] : { id: '', title: '' };
 };
+
+// The look a web link asks for in its title, read without its quotes.
+const linkStyleIn = (state: EditorState, link: SyntaxNode) => {
+  const title = link.getChild('LinkTitle');
+  return title && linkStyleOf(state.sliceDoc(title.from + 1, title.to - 1));
+};
+// Where the page has room for a card: in the note's own text, on a `line` of its own, or in a list `item` with nothing else in it.
+function cardRoom(state: EditorState, { from, to, parent }: SyntaxNode): 'line' | 'item' | null {
+  const holder = /^(?:Paragraph|Task)$/.test(parent?.name ?? '') ? parent!.parent : null;
+  if (holder?.name === 'Document') return 'line';
+  if (holder?.name !== 'ListItem' || holder.lastChild!.from !== parent!.from
+    || state.sliceDoc(parent!.from, parent!.to).replace(TASK_MARK, '').trim() !== state.sliceDoc(from, to)) return null;
+  for (let above = holder.parent; above; above = above.parent) if (above.name === 'Blockquote') return null;
+  return 'item';
+}
+// The looks in `text` still without an address, and where each stands.
+const blankLooks = (text: string, start = 0) => [...text.matchAll(/\[\]\( "(mention|bookmark|embed)"\)/g)]
+  .map(({ 0: { length }, 1: style, index }) => ({ from: start + index, to: start + index + length, style: style as LinkStyle }));
+const TASK_MARK = /^\[[ xX]\]\s+/;
+const LIST_MARK = /^\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/;
 
 function buildDecorations(state: EditorState): DecorationSet {
   const focused = state.field(focusField); const assets = state.field(assetsField);
@@ -385,13 +466,37 @@ function buildDecorations(state: EditorState): DecorationSet {
     switch (name) {
       case 'Link': case 'Autolink': {
         if (inWikilink(from, to)) return false;
+        const [blank] = blankLooks(state.sliceDoc(from, to));
+        if (blank) {
+          ranges.push(Decoration.replace({ widget: new BlankLookWidget(blank.style), blank }).range(from, to)); return false;
+        }
         const active = touches(from, to); const marks = children(node, 'LinkMark');
         const url = node.getChild('URL');
+        const style = linkStyleIn(state, node); const key = style && url && previewKey(state.sliceDoc(url.from, url.to));
+        if (style && key && !node.getChild('Image')) {
+          const found = assets.references[key]; const preview = found && 'preview' in found ? found.preview : undefined;
+          const line = lineOf(from); const room = style === 'mention' ? null : cardRoom(state, node);
+          if (room === 'line' && line.text.trim() === state.sliceDoc(from, to)) {
+            if (!onActiveLine(from)) {
+              const widget = new LinkCardWidget(line.text, assets, preview);
+              ranges.push(Decoration.replace({ widget, block: true }).range(line.from, line.to));
+              return false;
+            }
+          } else if (room === 'item' ? !onActiveLine(from) : !active) {
+            const source = room === 'item' ? state.sliceDoc(from, to)
+              : `${state.sliceDoc(from, node.getChild('LinkTitle')!.from)}"mention")`;
+            ranges.push(Decoration.replace({ widget: new MentionWidget(source, assets.references, preview) }).range(from, to));
+            return false;
+          }
+        }
         if (name === 'Autolink' || marks.length < 2) {
           ranges.push(markClass('fn-md-link').range(from, to));
           marks.forEach((mark) => syntaxMark(mark.from, mark.to, active)); return false; }
-        ranges.push(markClass('fn-md-link').range(marks[0].to, marks[1].from));
+        // `[](…)` has no text yet, and an empty mark is an error.
+        if (marks[1].from > marks[0].to) ranges.push(markClass('fn-md-link').range(marks[0].to, marks[1].from));
         syntaxMark(marks[0].from, marks[0].to, active); syntaxMark(marks[1].from, to, active);
+        tree.iterate({ from: marks[0].to, to: marks[1].from, enter: (part) => {
+          if (part.name === 'Escape') syntaxMark(part.from, part.from + 1, active); } });
         if (active && url) ranges.push(markClass('fn-md-url').range(url.from, url.to));
         return false;
       }
@@ -399,8 +504,9 @@ function buildDecorations(state: EditorState): DecorationSet {
         // The parser reads the brackets of `![[…]]` as an image.
         if (inWikilink(from + 1, to)) return false;
         const url = node.getChild('URL'); const marks = children(node, 'LinkMark');
+        const source = url ? state.sliceDoc(url.from, url.to) : '';
         const alt = marks.length > 1 ? state.sliceDoc(marks[0].to, marks[1].from) : '';
-        const widget = new ImageWidget(url ? assets.imageSources[state.sliceDoc(url.from, url.to)] : undefined, alt);
+        const widget = new ImageWidget(assets.imageSources[source], alt, source);
         if (touches(from, to)) {
           ranges.push(markClass('fn-md-mark').range(from, to), Decoration.widget({ widget, side: 1 }).range(to));
         } else ranges.push(Decoration.replace({ widget }).range(from, to));
@@ -445,6 +551,9 @@ function buildDecorations(state: EditorState): DecorationSet {
       case 'HTMLTag':
         ranges.push(markClass('fn-md-mark').range(from, to));
         return false;
+      case 'Escape':
+        if (!inWikilink(from, to)) syntaxMark(from, from + 1, touches(from, to));
+        return false;
     }
   } });
   return Decoration.set(ranges, true);
@@ -457,7 +566,9 @@ const previewField = StateField.define<DecorationSet>({
       || syntaxTree(tr.startState) !== syntaxTree(tr.state);
     return rebuild ? buildDecorations(tr.state) : value;
   },
-  provide: (field) => EditorView.decorations.from(field),
+  // A look waiting for its address is passed over and deleted as one.
+  provide: (field) => [EditorView.decorations.from(field), EditorView.atomicRanges.of((view) =>
+    view.state.field(field).update({ filter: (_from, _to, { spec }) => Boolean(spec.blank) }))],
 });
 
 
@@ -497,11 +608,21 @@ function setBlock(prefix: string): Command {
   };
 }
 
-// Inserts block-level Markdown on its own line at the caret, replacing any selection.
-function insertBlock(view: EditorView, markdown: string) {
+// Inserts block-level Markdown on its own line at the caret, replacing any selection; the caret lands `caret` characters into it,
+// by default on the line after.
+function insertBlock(view: EditorView, markdown: string, caret = markdown.length + 1) {
   const { from, to } = view.state.selection.main;
-  const insert = `${from > view.state.doc.lineAt(from).from ? '\n' : ''}${markdown}\n`;
-  view.dispatch({ changes: { from, to, insert }, selection: { anchor: from + insert.length }, scrollIntoView: true });
+  const lead = from > view.state.doc.lineAt(from).from ? '\n' : '';
+  view.dispatch({ changes: { from, to, insert: `${lead}${markdown}\n` }, selection: { anchor: from + lead.length + caret },
+    scrollIntoView: true });
+}
+
+// Opens a paragraph around the selection; a `<div>` would be dropped on the page and run into its neighbour. HTML goes on to the
+// next blank line, so text left on the line is kept out of it by one.
+function insertHtml(view: EditorView) {
+  const { from, to } = view.state.selection.main;
+  const open = `<p>${view.state.sliceDoc(from, to)}`; const after = view.state.sliceDoc(to, view.state.doc.lineAt(to).to);
+  insertBlock(view, `${open}</p>${after.trim() ? '\n' : ''}`, open.length);
 }
 
 const setHeading = (level: number) => setBlock(level ? `${'#'.repeat(level)} ` : '');
@@ -546,6 +667,149 @@ function upgradeLinks(view: EditorView) {
   }), userEvent: 'input.links' });
 }
 
+// The web link the caret is in or right after: a written link, or an address standing by itself. `card` tells whether it can be one:
+// it is in the note's own text or alone in its list item, rather than in a quote, heading or table.
+// Text shared from an app is replaced as a whole, so there `from` and `to` are its ends, and `shared` is the title found in it.
+type WebLink = { from: number; to: number; url: string; label: string; style: LinkStyle | null; written: boolean; card: boolean;
+  shared?: string | null };
+function webLinkAt(state: EditorState, pos: number): WebLink | null {
+  const tree = ensureSyntaxTree(state, pos, 100) || syntaxTree(state);
+  for (const side of [-1, 1] as const) {
+    let node: SyntaxNode | null = tree.resolveInner(pos, side);
+    const bare = (at: SyntaxNode) => at.name === 'URL' && !/^(?:Link|Autolink|Image)$/.test(at.parent!.name);
+    while (node && node.name !== 'Link' && node.name !== 'Autolink' && !bare(node))
+      node = node.parent;
+    const address = node?.name === 'URL' ? node : node?.getChild('URL');
+    if (!node || !address || node.getChild('Image')) continue;
+    // In `[Guide]( "https://…")` the address was typed where a look's name goes; it is still what the link is about.
+    const url = state.sliceDoc(address.from, address.to).replace(/^"(.*)"$/, '$1'); const marks = node.getChildren('LinkMark');
+    if (!isAddress(url) || !previewKey(url)) continue;
+    return { from: node.from, to: node.to, url, written: node.name === 'Link', style: linkStyleIn(state, node),
+      label: node.name === 'Link' && marks.length > 1 ? state.sliceDoc(marks[0].to, marks[1].from) : '',
+      card: Boolean(cardRoom(state, node)) };
+  }
+  return null;
+}
+// That link, or else the one the caret's line has nothing besides.
+function lineLinkAt(state: EditorState, pos: number): WebLink | null {
+  const line = state.doc.lineAt(pos); const at = line.text.search(/https?:/i);
+  const link = webLinkAt(state, pos) ?? (at < 0 ? null : webLinkAt(state, line.from + at + 1)); if (!link) return null;
+  const around = state.sliceDoc(line.from, link.from).replace(LIST_MARK, '') + state.sliceDoc(link.to, line.to);
+  return (pos >= link.from && pos <= link.to) || !around.trim() ? link : null;
+}
+
+// The one address in text just pasted, which still stands right before the caret, when it is something an app shared.
+function sharedLinkAt(state: EditorState, pasted: string): WebLink | null {
+  const to = state.selection.main.head; const from = to - pasted.length;
+  if (from < 0 || state.sliceDoc(from, to) !== pasted) return null;
+  const link = webLinkAt(state, from + pasted.search(/https?:/i) + 1);
+  if (!link || link.written || link.from < from || link.to > to) return null;
+  const found = sharedText(state.sliceDoc(from, link.from), state.sliceDoc(link.to, to));
+  return found && { ...link, from, to, shared: found.title };
+}
+
+// Leaves what a notice is about unread for good, in the text itself: a picture becomes a link to it, a card or mention keeps its
+// written title and address. A table, callout or line of text may hold one address several times, so the one meant is as far along
+// its text as its notice is among the notices drawn there; a picture the caret is in has its notice right after it.
+function leaveUnloaded(view: EditorView, button: HTMLElement) {
+  const { state } = view; const text = state.doc.toString(); const at = view.posAtDOM(button);
+  const addressOf = (notice: HTMLElement) => `${Boolean(notice.closest('.fn-trek'))} ${notice.dataset.unload}`;
+  const drawn = Array.from(view.contentDOM.querySelectorAll<HTMLElement>('[data-unload]'))
+    .filter((other) => addressOf(other) === addressOf(button) && view.posAtDOM(other) === at);
+  type Written = { from: number; to: number; insert: string };
+  const written: Written[] = []; const address = button.dataset.unload!;
+  if (button.closest('.fn-trek')) {
+    for (const { 0: { length }, 1: alt, 2: source, index } of text.matchAll(imagePattern)) {
+      if (source !== address) continue;
+      const label = alt || shortAddress(source);
+      written.push({ from: index, to: index + length, insert: text[index - 1] === '[' ? label : `[${label}](${source})` });
+    }
+  } else (ensureSyntaxTree(state, state.doc.length, 200) || syntaxTree(state)).iterate({ enter: ({ name, node, from, to }) => {
+    if (name !== 'Link' || !linkStyleIn(state, node) || node.getChild('Image')) return;
+    const url = node.getChild('URL'); const title = node.getChild('LinkTitle')!;
+    if (!url || previewKey(text.slice(url.from, url.to)) !== previewKey(address)) return;
+    if (/ plain.$/.test(text.slice(title.from, title.to))) return;
+    const labelEnd = node.getChildren('LinkMark')[1].from;
+    const label = text.slice(from + 1, labelEnd) || shortAddress(text.slice(url.from, url.to));
+    written.push({ from, to, insert: `[${label}${text.slice(labelEnd, title.to - 1)} plain${text.slice(title.to - 1, to)}` });
+  } });
+  const here: Written[] = [];
+  state.field(previewField).between(at, at, (from, to, { spec }) => {
+    if (spec.widget && from === at) here.push(...written.filter((item) => (to > at ? item.from >= at && item.to <= to : item.to === at)));
+  });
+  const meant = here[drawn.indexOf(button)];
+  if (meant) view.dispatch({ changes: meant, userEvent: 'input.link' });
+}
+
+// Links waiting to hear about their page, kept in place while writing goes on around them.
+type Waiting = { from: number; to: number };
+const setWaiting = StateEffect.define<{ add?: Waiting; remove?: Waiting }>();
+const waitingField = StateField.define<Waiting[]>({
+  create: () => [],
+  update(value, tr) {
+    let next = value;
+    if (tr.docChanged && next.length) {
+      // The same objects move, since the look being fetched holds on to its own.
+      for (const link of next) { link.from = tr.changes.mapPos(link.from, 1); link.to = tr.changes.mapPos(link.to, -1); }
+      next = [...next];
+    }
+    for (const effect of tr.effects) {
+      if (!effect.is(setWaiting)) continue;
+      const { add, remove } = effect.value;
+      next = [...next.filter((link) => link !== remove), ...(add ? [add] : [])];
+    }
+    return next;
+  },
+  provide: (field) => EditorView.decorations.from(field, (links) => Decoration.set(links.filter(({ from, to }) => from < to)
+    .map(({ from, to }) => markClass('fn-md-link-waiting').range(from, to)), true)),
+});
+
+// Gives the link at the caret another look. The page is asked about first, so its title comes in the same change and one Undo
+// brings the plain link back; an answer to a link edited meanwhile is dropped.
+// The title it is written with comes first, then the page's own, then the one in the text it was shared with, then its address.
+async function restyle(view: EditorView, style: LinkStyle | null, options: LiveEditorOptions, link: WebLink | null) {
+  if (!link) return;
+  const { state } = view; const before = state.sliceDoc(link.from, link.to);
+  // Choosing the look a link already has asks its page again only when it was told not to load.
+  if (link.shared === undefined && link.style === style && !before.endsWith(' plain")')) return;
+  const url = new URL(link.url).href.replace(/[()]/g, (char) => (char === '(' ? '%28' : '%29'));
+  const titled = (title: string) => linkText(title).replace(/\|/g, '\\|');
+  const named = link.label.trim() && !isAddress(link.label.trim()) && link.label !== titled(shortAddress(url));
+  const endUndo = () => view.state.facet(undoBreak).forEach((end) => end());
+  if (!style) {
+    const insert = named ? `[${link.label}](${link.url})` : link.shared ? `[${titled(link.shared)}](${url})` : link.url;
+    endUndo();
+    view.dispatch({ changes: { from: link.from, to: link.to, insert }, userEvent: 'input.link', annotations: isolateHistory.of('full') });
+    endUndo();
+    return;
+  }
+  const place: Waiting = { from: link.from, to: link.to };
+  view.dispatch({ effects: setWaiting.of({ add: place }) });
+  const preview = await options.onStyled?.(url) ?? null;
+  if (!view.dom.isConnected) return;
+  const { from, to } = place; const { doc, selection: { main } } = view.state;
+  if (doc.sliceString(from, to) !== before) { view.dispatch({ effects: setWaiting.of({ remove: place }) }); return; }
+  const line = doc.lineAt(from); const card = style !== 'mention' && link.card;
+  const found = preview?.title || link.shared; const label = named ? link.label : titled(found || shortAddress(url));
+  const lead = card && doc.sliceString(line.from, from).replace(LIST_MARK, '').trim() ? '\n' : '';
+  const rest = card ? doc.sliceString(to, line.to) : '';
+  const resting = main.empty && main.head >= from && main.head <= (rest.trim() ? to : to + rest.length);
+  // With nothing found out, the address stands in as the title of a mention and is selected, ready to be typed over. A card is
+  // finished with, so the caret goes to the next line and the card shows.
+  const open = resting && !card && !named && !found; const next = card && resting && !rest.trim() && line.to === doc.length;
+  const written = `[${label}](${url} "${style}")`; const start = from + lead.length;
+  const onward = rest.trim() || next ? 1 : line.to < doc.length ? rest.length + 1 : 0;
+  const insert = `${lead}${written}${rest.trim() || next ? '\n' : ''}`;
+  endUndo();
+  view.dispatch({ changes: { from, to, insert }, effects: setWaiting.of({ remove: place }), userEvent: 'input.link',
+    annotations: isolateHistory.of('full'),
+    ...(open ? { selection: { anchor: start + 1, head: start + 1 + label.length } }
+      : resting ? { selection: { anchor: start + written.length + (card ? onward : 0) } }
+        : {}) });
+  endUndo();
+  if (open) options.onUntitled?.();
+}
+
 // A trip item's card stands on its own line: typed on an empty line it fills it, typed after text it goes on the next line.
 function insertTrekCard(view: EditorView, card: TrekObject) {
   const embed = `![[${TREK_PREFIX}${card.ref}|${linkSafe(cardLines(card).name)}]]`;
@@ -587,14 +851,16 @@ function menuSource(options: LiveEditorOptions): MenuSource {
   const { t } = options;
   const run = (command: Command) => (view: EditorView) => { command(view); };
   const clipboard = (command: 'cut' | 'copy') => (view: EditorView) => { view.dom.ownerDocument.execCommand(command); };
-  const image: MenuItem[] = options.onPickImage ? [{ label: t('Image', '图片'),
+  const media: MenuItem[] = [...(options.onPickImage ? [{ label: t('Image', '图片'),
     description: t('Upload from This Device', '从设备上传，压缩后保存'), hint: '⌘⇧I',
     icon: 'image', keywords: 'image picture photo upload tupian 图片 照片 上传', run: () => options.onPickImage!() },
   { label: 'PDF', description: t('Upload a PDF to read in place', '上传 PDF，在笔记里直接阅读'), icon: 'pdf',
-    keywords: 'pdf document file upload attachment wenjian 文件 文档 附件 上传', run: () => options.onPickImage!(true) }] : [];
+    keywords: 'pdf document file upload attachment wenjian 文件 文档 附件 上传', run: () => options.onPickImage!(true) }] : []),
+  { label: 'HTML', description: t('Text, lists and tables written in HTML', '用 HTML 写文字、列表和表格'), hint: '<p>', icon: 'code',
+    keywords: 'html code source tag web daima 代码 源码 标签 网页', run: insertHtml }];
   // A snapshot may show the trip's own PDFs, such as tickets and bookings; up to eight show, typing narrows them.
   const tripPdfs = (): MenuItem[] => (options.onTripPdf && options.tripPdfs?.() || []).slice(0, 8).map((pdf) => ({
-    label: pdf.name, description: t('PDF in this trip', '这次旅行中的 PDF'), icon: 'pdf',
+    label: pdf.name, description: t('Read this trip’s PDF in the note', '旅行里的 PDF，放进笔记里直接阅读'), icon: 'pdf',
     keywords: 'pdf trip file booking ticket xingcheng 行程 文件 预订 票', run: () => options.onTripPdf!(pdf) }));
   // The trip's items match on what their card shows, those named by the query first; with nothing typed, the days and stays
   // come first, as the trip runs.
@@ -632,6 +898,37 @@ function menuSource(options: LiveEditorOptions): MenuSource {
     icon: 'note', keywords: 'link note wiki reference lianjie biji 链接 笔记 引用 双链', run: (view) => typeTrigger(view, '[[') },
   { label: t('Embed Note', '嵌入笔记'), description: t('Show another note, or one of its sections, here', '在这里显示另一篇笔记或其中一节'),
     hint: '![[', icon: 'embed', keywords: 'embed transclude note qianru 嵌入 笔记 引用', run: (view) => typeOnOwnLine(view, '![[') }] : [];
+  // The looks a web link can take. `current` is the one it has; a card is offered only where a line can be its own.
+  const linkLooks = (link: WebLink, pasted?: string): MenuItem[] => {
+    const look = (style: LinkStyle | null, label: string, description: string, icon: string): MenuItem => ({ label, description, icon,
+      hint: !pasted && link.style === style ? '✓' : undefined, run: (view) => void restyle(view, style, options,
+        pasted ? sharedLinkAt(view.state, pasted) : lineLinkAt(view.state, view.state.selection.main.head)) });
+    return [look(null, t('Link', '链接'), t('Plain address or text', '普通的网址或文字'), 'link'),
+      look('mention', t('Mention', '提及'), t('Icon and title in the line', '在句子里显示图标和标题'), 'mention'),
+      link.card ? look('bookmark', t('Bookmark', '书签'), t('A card with title and description', '带标题和简介的卡片'), 'bookmark')
+        : { label: t('Bookmark (needs its own line)', '书签（需要单独一行）'), icon: 'bookmark', disabled: true },
+      ...(link.card && siteOf(link.url)?.video ? [look('embed', t('Video', '视频'),
+        t('A cover that opens in a new tab', '显示封面，点击在新标签页播放'), 'video')] : [])];
+  };
+  // An address already on the line takes the look. Without one, the look is written first and the address pasted into it.
+  const typeLook = (view: EditorView, style: LinkStyle) => {
+    const { state } = view; const { head } = state.selection.main; const line = state.doc.lineAt(head);
+    const link = lineLinkAt(state, head); const blank = `[]( "${style}")`;
+    if (link && (style === 'mention' || link.card) && (link.style !== style || head <= link.to)) {
+      void restyle(view, style, options, link); return;
+    }
+    if (style === 'mention' || !line.text.replace(LIST_MARK, '').trim()) { typeTrigger(view, blank); return; }
+    // Right under a list or a quote a line would still be part of it.
+    typeOnOwnLine(view, LIST_MARK.test(line.text) || /^\s*>/.test(line.text) ? `\n${blank}` : blank);
+  };
+  const webLinks: MenuItem[] = options.onStyled ? [
+    { label: t('Web Mention', '网页提及'), description: t('Paste an address; it reads as icon and title', '粘贴网址，在句子里显示图标和标题'), icon: 'mention',
+      keywords: 'web link mention url wangye tiji 网页 链接 提及 网址', run: (view) => typeLook(view, 'mention') },
+    { label: t('Web Bookmark', '网页书签'), description: t('Paste an address; it shows as a card', '粘贴网址，显示为卡片'), icon: 'bookmark',
+      keywords: 'web link bookmark card url wangye shuqian 网页 链接 书签 卡片 网址', run: (view) => typeLook(view, 'bookmark') },
+    { label: t('Video Link', '视频链接'), description: t('YouTube, Bilibili, Vimeo, Douyin or TikTok', 'YouTube、哔哩哔哩、Vimeo、抖音或 TikTok'),
+      icon: 'video',
+      keywords: 'video youtube bilibili vimeo douyin tiktok shipin 视频 链接 哔哩哔哩 抖音', run: (view) => typeLook(view, 'embed') }] : [];
   const blocks = (): MenuItem[] => [
     { label: t('Text', '文本'), description: t('Plain paragraph', '普通段落'), icon: 'T',
       keywords: 'text paragraph plain zhengwen 正文 段落', run: run(setBlock('')) },
@@ -652,15 +949,15 @@ function menuSource(options: LiveEditorOptions): MenuSource {
   ];
   // `![[trek:` narrows the link menu to the trip's items, as this entry types it.
   const tripItem = (): MenuItem[] => options.tripObjects?.().length ? [{ label: t('Trip Item', '行程内容'),
-    description: t('A place, booking, day or stay from this trip', '这次旅行中的地点、预订、日程或住宿'), hint: '![[trek:',
-    icon: 'place', keywords: 'trip place booking reservation day stay hotel xingcheng 行程 地点 预订 日程 住宿 酒店',
+    description: t('A card for a place, booking, day, stay or file', '地点、预订、日程、住宿或文件的卡片'), hint: '![[trek:',
+    icon: 'place', keywords: 'trip place booking reservation day stay hotel file xingcheng wenjian 行程 地点 预订 日程 住宿 酒店 文件',
     run: (view) => typeOnOwnLine(view, `![[${TREK_PREFIX}`) }] : [];
   const fromTrip = (): MenuItem[] => [...tripItem(), ...tripPdfs()];
   return {
     slash: () => [
-      ...(image.length ? [{ label: t('Media', '媒体'), items: image }] : []),
+      { label: t('Media', '媒体'), items: media },
       ...(fromTrip().length ? [{ label: t('From this trip', '来自这次旅行'), items: fromTrip() }] : []),
-      ...(noteLink.length ? [{ label: t('Links', '链接'), items: noteLink }] : []),
+      ...(noteLink.length + webLinks.length ? [{ label: t('Links', '链接'), items: [...noteLink, ...webLinks] }] : []),
       { label: t('Basic Blocks', '基础块'), items: [...blocks(), divider] },
     ],
     links: options.searchNotes && (async (query, view) => {
@@ -676,11 +973,29 @@ function menuSource(options: LiveEditorOptions): MenuSource {
       }));
       return [{ items: notes }, ...(query.trim() ? tripSection(query) : [])];
     }),
+    // A pasted address stays a link; the menu under it offers the other looks. One pasted into a look written first takes it at once.
+    // One pasted in what an app shares may take the place of all of it, with the title from there.
+    paste: options.onStyled && ((view, pasted) => {
+      const { state } = view; const { head } = state.selection.main; const link = webLinkAt(state, head);
+      if (!link || link.to < head || link.from > head - pasted.length) {
+        const shared = sharedLinkAt(state, pasted);
+        return shared && [{ items: linkLooks(shared, pasted) }];
+      }
+      if (!link.written) return [{ items: linkLooks(link) }];
+      if (link.style && !link.label) {
+        const { style } = link; const from = link.from + 3;
+        view.dispatch({ changes: [{ from: link.from, to: from }, { from: from + link.url.length, to: link.to }], userEvent: 'input.link' });
+        void restyle(view, style, options, webLinkAt(view.state, view.state.selection.main.head));
+      }
+      return null;
+    }),
     context: (view) => {
+      const web = options.onStyled && lineLinkAt(view.state, view.state.selection.main.head);
       const selected = !view.state.selection.main.empty; const typed = titleLinks(view.state).length;
       return [
         ...(typed ? [{ label: t('Links', '链接'), items: [{ label: t('Keep {count} typed links working after renames',
           '让 {count} 个手打的链接在改名后依然有效', { count: typed }), icon: 'link', run: upgradeLinks }] }] : []),
+        ...(web ? [{ label: t('Show Link As', '链接显示为'), items: linkLooks(web) }] : []),
         { layout: 'icons', label: t('Format', '格式'), items: [
           { label: t('Bold', '加粗'), hint: '⌘B', icon: 'B', run: run(toggleInline('**')) },
           { label: t('Italic', '斜体'), hint: '⌘I', icon: 'I', run: run(toggleInline('*')) },
@@ -688,7 +1003,7 @@ function menuSource(options: LiveEditorOptions): MenuSource {
           { label: t('Inline Code', '行内代码'), hint: '⌘E', icon: 'code', run: run(toggleInline('`')) },
           { label: t('Link', '链接'), hint: '⌘K', icon: 'link', run: run(insertLink) },
         ] },
-        { label: t('Insert', '插入'), items: [...image, ...noteLink, divider] },
+        { label: t('Insert', '插入'), items: [...media, ...noteLink, ...webLinks, divider] },
         { layout: 'icons', label: t('Turn Into', '转换为'), items: blocks() },
         { items: [
           { label: t('Cut', '剪切'), hint: '⌘X', icon: 'cut', disabled: !selected, run: clipboard('cut') },
@@ -701,6 +1016,7 @@ function menuSource(options: LiveEditorOptions): MenuSource {
     text: (kind) => kind === 'link' ? {
       empty: t('No matching notes', '没有匹配的笔记'), loading: t('Searching notes…', '正在查找笔记…'),
       footer: t('↑↓ to choose · ↵ to link · esc to close', '↑↓ 选择 · ↵ 链接 · esc 关闭') }
+      : kind === 'paste' ? { empty: '', footer: t('↓ to choose · keep typing to leave it as pasted', '↓ 选择 · 继续输入则保持原样') }
       : { empty: t('No matching blocks', '没有匹配的块'),
         footer: t('↑↓ to choose · ↵ to insert · esc to close', '↑↓ 选择 · ↵ 插入 · esc 关闭') },
   };
@@ -741,6 +1057,20 @@ const contentLimit = EditorState.transactionFilter.of((tr) => {
   return tooLong ? [] : tr;
 });
 
+// What is typed or pasted at a look waiting for its address, or over it, goes where the address belongs.
+const fillLook = EditorState.transactionFilter.of((tr) => {
+  const typed = tr.isUserEvent('input.type');
+  if (!tr.docChanged || !(typed || tr.isUserEvent('input.paste'))) return tr;
+  const { main } = tr.startState.selection; const line = tr.startState.doc.lineAt(main.from); let text = '';
+  const blank = blankLooks(line.text, line.from).find(({ from, to }) => main.from >= from && main.to <= to);
+  if (!blank) return tr;
+  tr.changes.iterChanges((_fromA, _toA, _fromB, _toB, inserted) => { text += inserted.toString(); });
+  const address = /^\s*(https?:\/\/\S+)\s*$/i.exec(text)?.[1]; const from = blank.from + '[]('.length;
+  if (!address && !(typed && !tr.isUserEvent('input.type.compose') && main.empty && /^\S$/.test(text))) return tr;
+  return { changes: { from, insert: address ?? text }, selection: { anchor: from + (address ?? text).length }, scrollIntoView: true,
+    userEvent: address ? 'input.paste' : 'input.type' };
+});
+
 export function createLiveEditor(parent: HTMLElement, doc: string, options: LiveEditorOptions) {
   const external = StateEffect.define<null>();
   const follow = (target: EditorView, href: string) => {
@@ -751,7 +1081,7 @@ export function createLiveEditor(parent: HTMLElement, doc: string, options: Live
     parent,
     state: EditorState.create({ doc, extensions: [
       options.collab || [history(), keymap.of(historyKeymap)], new LanguageSupport(noteLanguage), EditorView.lineWrapping, bidiLines,
-      assetsField, focusField, tablesField, previewField, contentLimit, linkOpener.of((href) => follow(view, href)),
+      assetsField, focusField, tablesField, previewField, waitingField, contentLimit, fillLook, linkOpener.of((href) => follow(view, href)),
       editorMenu(menuSource(options)),
       placeholder(options.t('Type / for blocks and images, or paste and drop images here', '输入 / 插入图片和块，也可直接粘贴或拖入图片')),
       keymap.of([...formattingKeymap,
@@ -787,6 +1117,11 @@ export function createLiveEditor(parent: HTMLElement, doc: string, options: Live
         return true;
       } }),
     ] }),
+  });
+  // The editor leaves what happens inside its widgets to them, so this listens on the page around it.
+  view.dom.addEventListener('click', ({ target }) => {
+    const button = (target as HTMLElement).closest<HTMLElement>('[data-unload]');
+    if (button) leaveUnloaded(view, button);
   });
   // Read-only handle for integration tests and console debugging; jsdom cannot type into contenteditable.
   Object.defineProperty(parent, 'liveEditorView', { value: view, configurable: true });

@@ -1,11 +1,12 @@
 import type { Translate } from './i18n';
+import { wikilinkPattern } from '../shared/links.cjs';
 
 
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 // Counts what a reader sees: a link `[[id|Label]]` counts as its label. As in Obsidian, each CJK character is a word, and
 // any other run of letters or digits is one; characters leave out line breaks.
 function writingCounts(markdown: string) {
-  const text = markdown.replace(/\[\[[^\]|]*\|([^\]]*)\]\]/g, '$1').replace(/\[\[([^\]]*)\]\]/g, '$1');
+  const text = markdown.replace(wikilinkPattern, (_match, target: string, label?: string) => label ?? target);
   const words = Array.from(text.matchAll(/[\p{L}\p{N}]+/gu)).reduce((total, [run]) => {
     const cjk = Array.from(run).filter((character) => CJK.test(character)).length;
     return total + cjk + (cjk === Array.from(run).length ? 0 : run.split(CJK).filter(Boolean).length);

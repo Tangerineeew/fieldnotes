@@ -18,7 +18,7 @@ html { -webkit-tap-highlight-color: transparent; }
 @media (hover: none) {
   :is(.fn-finder-row, .fn-history-entry, .fn-backlink, .fn-grant-option, .fn-palette-row, .fn-outline-item, a.fn-trek-main,
     button.fn-finder-crumb, .fn-linked-trip-open, .fn-folder-menu button, .fn-icon-picker-grid button):active:not(:disabled) {
-    background: var(--bg-hover); transition: background-color 0s 80ms; }
+    background-color: var(--bg-hover); transition: background-color 0s 80ms; }
 }
 
 body.trek-ui,
@@ -177,20 +177,8 @@ input[dir="auto"] { text-align: left; }
 .fn-eyebrow-skeleton { display: inline-block; width: 120px; height: 11px; vertical-align: middle; }
 .fn-folder-form { margin-bottom: 10px; }
 .fn-folder-create-fields { display: grid; grid-template-columns: 46px minmax(0, 1fr); gap: 8px; align-items: start; }
-.fn-folder-icon-input { position: relative; }
-/* Field hints that surface as tooltips: beside the new folder's icon field, and under the icon field in a window. */
-:is(.fn-folder-icon-help, .fn-modal .fn-icon-field small) { position: absolute; width: max-content; max-width: 190px; padding: 7px 9px;
-  border: 1px solid var(--border-primary); border-radius: 9px; background: var(--bg-primary);
-  box-shadow: 0 8px 24px color-mix(in oklch, var(--text-primary) 12%, transparent); opacity: 0; pointer-events: none;
-  transition: opacity 150ms ease, transform 150ms ease; }
-.fn-folder-icon-help { z-index: 5; inset-inline-start: calc(100% + 8px); top: 50%; transform: translateY(-50%) translateX(-4px); }
-[dir="rtl"] .fn-folder-icon-help { transform: translateY(-50%) translateX(4px); }
-.fn-folder-icon-input:focus-within .fn-folder-icon-help { opacity: 1;
-  transform: translateY(-50%) translateX(0); transition-delay: 350ms; }
-@media (hover: hover) { .fn-folder-icon-input:hover .fn-folder-icon-help { opacity: 1;
-  transform: translateY(-50%) translateX(0); transition-delay: 350ms; } }
-@media (prefers-reduced-motion: reduce) { :is(.fn-folder-icon-help, .fn-modal .fn-icon-field small) { transition-property: opacity; } }
-.fn-emoji-input { text-align: center; font-size: 18px; }
+.fn-folder-create-fields > div:last-child { grid-area: 1 / 2; }
+.fn-folder-create-fields .fn-icon-picker-panel { grid-column: 1 / -1; grid-row: 2; }
 .fn-folder-menu { position: absolute; z-index: 15; inset-inline-end: 4px; top: 37px; display: grid; min-width: 142px; padding: 4px;
   border: 1px solid var(--border-primary); border-radius: 12px; background: var(--bg-primary);
   box-shadow: 0 12px 30px color-mix(in oklch, var(--text-primary) 16%, transparent); transform-origin: top right;
@@ -212,10 +200,8 @@ input[dir="auto"] { text-align: left; }
 .fn-folder-title { display: grid; gap: 4px; min-width: 0; }
 .fn-folder-title > span:last-child { min-width: 0; overflow-wrap: anywhere; }
 .fn-folder-title > span.fn-eyebrow:first-child { font-size: 12px; font-weight: 500; line-height: 1.3; }
-.fn-icon-field { display: grid; gap: 3px; min-width: 0; }
-.fn-icon-field .trek-input { min-height: 42px; }
-.fn-icon-field small { font-size: 11px; line-height: 1.3; }
 .fn-person-empty { padding: 7px; font-size: 12px; }
+.fn-unread { margin: 0; font-size: 13px; }
 .fn-linked-trip-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 /* Every row lines up: name, then its kind and the way in, then a 34px place for removing, kept empty where there is none. */
 .fn-linked-trip-list li { display: grid; grid-template-columns: minmax(0, 1fr) 34px; align-items: center; gap: 8px; min-width: 0; }
@@ -248,22 +234,22 @@ input[dir="auto"] { text-align: left; }
 @media (hover: hover) { .fn-modal-close:hover { color: var(--text-primary); background: var(--bg-hover); } }
 .fn-modal-close:focus-visible { outline: 2px solid color-mix(in oklch, var(--accent) 55%, transparent); outline-offset: 2px;
   color: var(--text-primary); background: var(--bg-hover); }
-.fn-modal-folder-settings { display: grid; grid-template-columns: 46px minmax(0, 1fr); gap: 14px; align-items: start; }
-.fn-modal-folder-settings > .fn-setting-field:first-child { grid-column: 1; grid-row: 1; }
-.fn-modal-folder-settings > .fn-setting-field:last-child { grid-column: 2; grid-row: 1; }
-.fn-modal-folder-settings .fn-setting-field:first-child .fn-emoji-input { width: 46px; padding-inline: 0; }
+/* Both fields share one grid: labels, controls and hints in rows, and the open icon panel under them across the whole width. */
+.fn-modal-folder-settings { display: grid; grid-template-columns: 46px minmax(0, 1fr); gap: 7px 14px; align-items: start; }
+.fn-modal-folder-settings > .fn-setting-field { display: contents; }
+.fn-modal-folder-settings > .fn-setting-field > * { grid-column: 2; }
+.fn-modal-folder-settings > .fn-setting-field:first-child > .trek-label { grid-area: 1 / 1; }
+.fn-modal-folder-settings .fn-icon-picker-trigger { grid-area: 2 / 1; }
+.fn-modal-folder-settings .fn-icon-picker-panel { grid-area: 4 / 1 / auto / -1; }
 .fn-modal-folder-settings .trek-input, .fn-modal-folder-settings .trek-select { box-sizing: border-box; min-height: 42px; height: 42px; }
 .fn-setting-field { display: grid; gap: 7px; min-width: 0; }
-.fn-modal .fn-icon-field { position: relative; display: block; }
-.fn-modal .fn-icon-field small { z-index: 4; inset-inline-start: 0; top: calc(100% + 6px); transform: translateY(-3px); }
-.fn-modal .fn-icon-field:focus-within small { opacity: 1; transform: translateY(0); }
-@media (hover: hover) { .fn-modal .fn-icon-field:hover small { opacity: 1; transform: translateY(0); } }
 .fn-modal-section { margin-top: 26px; }
 /* A question before acting sits above any window already open, and is only as wide as a sentence or two needs. */
 .fn-confirm-backdrop { z-index: 35; }
 .fn-confirm { width: min(420px, 100%); padding: 22px; gap: 20px; }
 .fn-confirm h2 { margin: 0 0 -12px; font-size: 17px; font-weight: 600; line-height: 1.3; text-wrap: balance; }
-.fn-confirm-message { margin: 0; color: var(--text-secondary); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.fn-confirm-message { margin: 0; white-space: pre-line; color: var(--text-secondary); font-size: 14px; line-height: 1.6;
+  overflow-wrap: anywhere; }
 .fn-confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .fn-confirm:focus { outline: none; }
 .fn-modal-section-heading { display: grid; gap: 4px; margin-bottom: 11px; }
@@ -384,6 +370,9 @@ input[dir="auto"] { text-align: left; }
 .fn-trip-create-context strong { min-width: 0; }
 .fn-trip-create-context > span { text-align: end; }
 .fn-trip-create-context p { grid-column: 1 / -1; margin: 0; font-size: 12px; line-height: 1.5; }
+/* In sight wherever in a long note its writer is, above the word count that sticks there too. */
+.fn-draft-unkept { position: sticky; z-index: 5; bottom: calc(48px + var(--fn-chrome-bottom)); margin: 0; padding: 10px 14px;
+  border-radius: 12px; font-size: 13px; background: color-mix(in oklch, var(--warning) 14%, var(--bg-card)); }
 @keyframes fn-content-in { from { opacity: .45; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes fn-content-in-forward { from { opacity: .45; transform: translateX(10px); } to { opacity: 1; transform: translateX(0); } }
 @keyframes fn-content-in-backward { from { opacity: .45; transform: translateX(-10px); } to { opacity: 1; transform: translateX(0); } }
@@ -451,14 +440,14 @@ input[dir="auto"] { text-align: left; }
 .fn-md-wikilink { cursor: text; }
 /* Still resolving: dimmed. Out of reach: a muted, unlinked label that keeps the target's title to itself. */
 .fn-md-wikilink--pending { color: var(--text-muted); text-decoration-style: dashed; }
-.fn-md-wikilink--locked, .fn-markdown a[href="#fieldnotes-unavailable"] { color: var(--text-muted); text-decoration: none; cursor: help; }
+.fn-md-wikilink--locked, .fn-rendered a[href="#fieldnotes-unavailable"] { color: var(--text-muted); text-decoration: none; cursor: help; }
 /* A note this reader can't open carries a line lock drawn in the text's own colour, not an emoji, so it follows the theme. */
-:is(.fn-md-wikilink--locked, .fn-markdown a[href="#fieldnotes-unavailable"], .fn-embed--locked, .fn-backlink-locked)::before {
+:is(.fn-md-wikilink--locked, .fn-rendered a[href="#fieldnotes-unavailable"], .fn-embed--locked, .fn-backlink-locked)::before {
   content: ''; display: inline-block; width: .95em; height: .95em; margin-inline-end: .3em; vertical-align: -.12em;
   background: currentColor; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' \
 stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='5' y='10.5' width='14' height='10' rx='2'/%3E\
 %3Cpath d='M8.5 10.5V7.5a3.5 3.5 0 0 1 7 0v3'/%3E%3C/svg%3E") center / contain no-repeat; }
-.fn-editor-menu { position: fixed; z-index: 20; display: flex; flex-direction: column; min-width: 232px;
+.fn-editor-menu { position: fixed; z-index: 40; display: flex; flex-direction: column; min-width: 232px;
   max-width: min(320px, calc(100vw - 16px)); max-height: min(420px, 70vh); overflow-y: auto; padding: 5px;
   border: 1px solid var(--border-primary); border-radius: 12px; background: var(--bg-card, var(--bg-primary));
   color: var(--text-primary); font-size: 13px; box-shadow: 0 1px 2px color-mix(in oklch, var(--text-primary) 8%, transparent),
@@ -502,10 +491,9 @@ stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'
 .fn-editor-menu-footer { flex: none; margin: 5px -5px -5px; padding: 7px 12px;
   border-top: 1px solid var(--border-secondary, var(--border-primary)); color: var(--text-muted); font-size: 11px; }
 .fn-md-table { display: flex; padding-block: 6px; cursor: text; }
-.fn-md-table > div { flex: 1; min-width: 0; overflow-x: auto; white-space: normal; }
+/* A wide table scrolls here; were its width counted, it would widen the whole editor on a phone. An embed and a callout do the same. */
+.fn-md-table > div { flex: 1; contain: inline-size; min-width: 0; overflow-x: auto; white-space: normal; }
 .fn-md-table-lead { flex: none; white-space: pre; }
-.fn-md-table table { border-collapse: collapse; }
-.fn-md-table th, .fn-md-table td { padding: 6px 10px; border: 1px solid var(--border-primary); }
 .fn-props { display: grid; gap: 2px; margin: 14px 0 4px; padding: 6px 0; border-block: 1px solid var(--border-primary); }
 .fn-prop-row { display: grid; grid-template-columns: minmax(110px, 180px) minmax(0, 1fr); gap: 12px; align-items: start; padding: 6px 2px; }
 .fn-prop-row dt { display: flex; align-items: center; gap: 7px; min-width: 0; margin: 0; color: var(--text-secondary); font-size: 13px; }
@@ -604,6 +592,7 @@ stroke='black' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'
 .fn-collab-failure { padding: 14px 16px; border: 1px solid color-mix(in oklch, oklch(.62 .19 30) 45%, var(--border-primary));
   border-radius: 12px; background: color-mix(in oklch, oklch(.62 .19 30) 8%, transparent); }
 .fn-collab-failure p { margin: 0 0 8px; }
+.fn-collab-text { gap: 6px; margin-bottom: 12px; font-size: 13px; }
 .fn-collab-connecting { padding: 12px 0; }
 .fn-collab-connecting:has(> .fn-detail-header) { padding: 0; }
 /* Remote cursors: names stay visible like Notion instead of y-codemirror's hover-only label. */
@@ -627,6 +616,10 @@ img.fn-note-icon--large { width: 48px; height: 48px; border-radius: 9px; }
 @media (hover: hover) { .fn-icon-picker-trigger:hover { border-color: var(--border-primary);
   background: var(--bg-hover); } }
 .fn-icon-picker-placeholder { font-size: 13px; }
+/* A folder's icon is a field beside its name: the button and the panel take their own places in the form's grid. */
+.fn-icon-picker--folder { display: contents; }
+.fn-icon-picker--folder .fn-icon-picker-trigger { box-sizing: border-box; width: 46px; height: 42px; padding: 0;
+  border: 1px solid var(--border-primary); font-size: 18px; }
 .fn-icon-picker-panel { position: absolute; z-index: 15; inset-inline-start: 0; top: calc(100% + 6px); display: grid; gap: 10px;
   width: min(300px, calc(100vw - 48px)); padding: 12px; border: 1px solid var(--border-primary); border-radius: 12px;
   background: var(--bg-primary);
@@ -642,27 +635,34 @@ img.fn-note-icon--large { width: 48px; height: 48px; border-radius: 9px; }
 .fn-icon-picker-custom .trek-input { flex: 1; min-width: 0; }
 .fn-icon-picker-actions { justify-content: space-between; }
 .fn-icon-picker-problem { margin: 0; color: oklch(.62 .19 30); font-size: 12px; }
+.fn-icon-picker--folder .fn-icon-picker-panel { position: static; box-sizing: border-box; grid-template-columns: minmax(0, 1fr);
+  width: auto; box-shadow: none; }
+@media (max-width: 700px) { .fn-icon-picker--folder .fn-icon-picker-grid { grid-template-columns: repeat(auto-fill, minmax(44px, 1fr)); } }
 @media (prefers-reduced-motion: reduce) { .fn-icon-picker-panel { animation: none; } }
 .fn-editor-source { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0);
   border: 0; }
 .fn-markdown { min-height: 100px; padding: 16px 0 6px; line-height: 1.75; overflow-wrap: anywhere; }
-/* An embedded note reads the same inside the editor as on the page, and so do the pictures in a table or callout. */
-:is(.fn-markdown, .fn-embed-body, .fn-md-table, .fn-md-callout) img { display: block; max-width: 100%; height: auto; margin: 8px 0;
+/* What Markdown is drawn into, on the page and in the editor alike, so a table, a callout or an embedded note reads the same in both. */
+.fn-rendered img { display: block; max-width: 100%; height: auto; margin: 8px 0;
   border-radius: 9px; }
-:is(.fn-markdown, .fn-embed-body) :is(h1, h2, h3) { line-height: 1.3; text-wrap: balance; }
-:is(.fn-markdown, .fn-embed-body) h1 { font-size: var(--fn-h1); }
-:is(.fn-markdown, .fn-embed-body) h2 { font-size: var(--fn-h2); }
+.fn-rendered :is(h1, h2, h3) { line-height: 1.3; text-wrap: balance; }
+.fn-rendered h1 { font-size: var(--fn-h1); }
+.fn-rendered h2 { font-size: var(--fn-h2); }
 /* Pictures in a note carry a hairline of pure black (white in the dark theme) at 10%, so a light photo keeps its edge on the page. */
-:is(.fn-markdown, .fn-embed-body) img { outline: 1px solid oklch(0 0 0 / .1); outline-offset: -1px; }
-[data-theme="dark"] :is(.fn-markdown, .fn-embed-body) img { outline-color: oklch(1 0 0 / .1); }
-:is(.fn-markdown, .fn-embed-body) h3 { font-size: var(--fn-h3); }
-:is(.fn-markdown, .fn-embed-body) pre { padding: 14px; overflow-x: auto; background: var(--bg-secondary);
+.fn-rendered img { outline: 1px solid oklch(0 0 0 / .1); outline-offset: -1px; }
+[data-theme="dark"] .fn-rendered img { outline-color: oklch(1 0 0 / .1); }
+.fn-rendered h3 { font-size: var(--fn-h3); }
+.fn-rendered pre { padding: 14px; overflow-x: auto; background: var(--bg-secondary);
   border: 1px solid var(--border-primary); border-radius: 9px; }
-:is(.fn-markdown, .fn-embed-body) blockquote { margin-inline: 0; padding: 10px 14px; border: 1px solid var(--border-primary);
+.fn-rendered blockquote { margin-inline: 0; padding: 10px 14px; border: 1px solid var(--border-primary);
   border-radius: 9px; background: var(--bg-secondary); color: var(--text-secondary); }
-:is(.fn-markdown, .fn-embed-body) a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
-:is(.fn-markdown, .fn-embed-body) table { display: block; overflow-x: auto; border-collapse: collapse; }
-:is(.fn-markdown, .fn-embed-body) :is(th, td) { border: 1px solid var(--border-primary); padding: 8px; }
+.fn-rendered a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.fn-rendered table { display: block; overflow-x: auto; border-collapse: collapse; }
+.fn-rendered :is(th, td) { border: 1px solid var(--border-primary); padding: 8px; }
+/* Left to itself a column shrinks to a single letter, which is where the browser may break Chinese. So a word, a date or a price stays
+   on one line, a longer text and a picture keep the room they asked for when drawn, and past that the table scrolls. */
+.fn-rendered :is(th, td) { min-width: calc(max(var(--fn-cell, 0px), min(var(--fn-picture, 0px), 6em)) + 20px); white-space: nowrap; }
+.fn-rendered :is(th, td)[style*="--fn-cell"] { white-space: normal; }
 .fn-backlinks { margin-top: 28px; padding-top: 14px; border-top: 1px solid var(--border-primary); }
 /* Scoped under its section so the workspace's own h3 size never outranks it. */
 .fn-backlinks > .fn-backlinks-title, .fn-mentions > .fn-backlinks-title { display: flex; align-items: center; gap: 8px; margin: 0 0 6px;
@@ -743,6 +743,32 @@ img.fn-note-icon--inline { width: 18px; height: 18px; border-radius: 4px; }
 .fn-grant-option .trek-muted { font-size: 12px; }
 .fn-grant-warning { margin: 0 0 18px; color: var(--text-secondary); font-size: 12px; line-height: 1.55; }
 .fn-grant-actions { justify-content: flex-end; }
+/* Choosing notes from the library for a trip: only the list scrolls and gives way, so the question, what adding does and the
+   buttons are always whole. A window too low even for that scrolls as any other. */
+.fn-library-picker { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+.fn-library-picker > :not(.fn-library-list) { flex: none; }
+.fn-library-picker > .fn-finder-search { order: 0; }
+.fn-library-picker > .fn-field-hint, .fn-library-problem p { margin: 0; }
+.fn-modal-body:has(> .fn-library-picker) { display: flex; flex-direction: column; }
+.fn-library-list { flex: 0 1 auto; min-height: 96px; max-height: 280px; overflow-y: auto; overscroll-behavior: contain; }
+.fn-library-note > :is(.fn-icon, .fn-note-icon) { margin-inline-end: 6px; }
+.fn-library-note > .fn-icon { width: 15px; height: 15px; vertical-align: -2px; color: var(--text-secondary); }
+.fn-library-note > .trek-muted { margin-inline-start: 8px; }
+.fn-grant-option:has(input:disabled) { cursor: default; opacity: .6; }
+.fn-library-modes { display: grid; gap: 4px; }
+.fn-library-modes legend { margin-bottom: 6px; padding: 0; font-size: 13px; font-weight: 600; }
+.fn-library-modes .fn-grant-option { align-items: start; padding-block: 9px; border: 1px solid var(--border-primary); border-radius: 10px; }
+.fn-library-modes .fn-grant-option:has(:checked) { border-color: var(--accent); }
+.fn-library-modes .fn-grant-option input { margin-top: 3px; }
+.fn-library-modes .fn-grant-option > span { grid-column: 2 / -1; white-space: normal; }
+.fn-library-modes strong, .fn-library-modes small { display: block; }
+.fn-library-modes strong { font-weight: 600; }
+.fn-library-modes small { color: var(--text-secondary); font-size: 12px; line-height: 1.5; }
+.fn-library-footer { display: grid; gap: 10px; }
+.fn-library-footer .fn-grant-warning { margin: 0; }
+.fn-library-footer strong { color: var(--text-primary); }
+.fn-library-problem { color: var(--danger); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.fn-library-problem ul { margin: 4px 0 0; padding-inline-start: 18px; }
 .fn-collaborator-bulk-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: -8px 0 14px;
   padding: 10px 0 0; border-top: 1px solid var(--border-primary); }
 .fn-collaborator-bulk-actions .trek-muted { min-width: 0; font-size: 11px; }
@@ -801,7 +827,7 @@ span.fn-finder-crumb { cursor: default; }
 .fn-search-clear { width: 28px; min-width: 28px; height: 28px; }
 .fn-finder-search > .fn-search-clear { position: absolute; inset-inline-end: 2px; }
 .fn-new-folder { position: relative; flex: 0 0 auto; }
-.fn-finder-toolbar :is(.fn-refresh, .fn-new-note, .fn-sort-button), .fn-new-folder > .fn-icon-button {
+.fn-finder-toolbar :is(.fn-refresh, .fn-new-note, .fn-add-from-library, .fn-sort-button), .fn-new-folder > .fn-icon-button {
   --fn-size: calc(34px + var(--fn-wide) * 6);
   width: var(--fn-size); min-width: var(--fn-size); height: var(--fn-size); flex: 0 0 auto; }
 .fn-new-folder-popover { position: absolute; z-index: 15; inset-inline-end: 0; top: calc(100% + 6px); width: 286px; padding: 12px;
@@ -810,12 +836,8 @@ span.fn-finder-crumb { cursor: default; }
   animation: fn-popover-in 180ms var(--trek-ease-quint); }
 [dir="rtl"] .fn-new-folder-popover { transform-origin: top left; }
 .fn-new-folder-popover .fn-folder-form { margin: 0; }
-/* In the window on a phone the icon's hint is a note under the fields, where a tooltip would cover the name; Create fills the line. */
+/* In the window on a phone Create fills the line. */
 .fn-new-folder-modal .fn-folder-form { gap: 14px; margin: 0; }
-.fn-new-folder-modal .fn-folder-icon-input { display: contents; }
-/* Specific enough to outrank the tooltip rule, which reaches .fn-modal. */
-.fn-new-folder-modal .fn-folder-icon-input .fn-folder-icon-help { position: static; grid-column: 1 / -1; grid-row: 2; width: auto;
-  max-width: none; padding: 0; border: 0; background: none; box-shadow: none; opacity: 1; transform: none; font-size: 11.5px; }
 .fn-new-folder-modal .fn-folder-form > .trek-btn { width: 100%; min-height: 44px; }
 /* The Finder card is the same size on the library and on a trip page in the same window, and a comfortable one, rather than
    whatever space each frame happens to leave. TREK keeps part of the window for itself: above the plugin page 64px and above
@@ -842,7 +864,7 @@ span.fn-finder-crumb { cursor: default; }
 [data-fill][data-form-factor="phone"] .fn-shell[data-view="library"] > .fn-finder-card > .fn-finder { flex: 1 1 0; height: auto; }
 .fn-finder { display: flex; height: calc(580px + var(--fn-wide) * 300); overflow-x: auto;
   overscroll-behavior-x: contain; }
-.fn-finder-column { display: flex; flex: 0 0 var(--fn-column, calc(236px + var(--fn-wide) * 64)); flex-direction: column; gap: 1px;
+.fn-finder-column { display: flex; flex: 0 0 var(--fn-column, calc(236px + var(--fn-wide) * 64)); flex-direction: column; gap: 2px;
   box-sizing: border-box;
   padding: calc(6px + var(--fn-wide) * 2);
   overflow-y: auto; border-inline-end: 1px solid var(--border-primary); }
@@ -864,16 +886,20 @@ span.fn-finder-crumb { cursor: default; }
   -webkit-touch-callout: none; }
 .fn-finder-row .fn-icon, .fn-finder-row img.fn-note-icon { width: calc(16px + var(--fn-wide) * 3); height: calc(16px + var(--fn-wide) * 3);
   color: var(--text-secondary); }
-.fn-finder-row .fn-note-icon:not(img), .fn-finder-glyph { display: inline-grid; place-items: center; width: calc(16px + var(--fn-wide) * 3);
+.fn-finder-row .fn-note-icon:not(img) { display: inline-grid; place-items: center; width: calc(16px + var(--fn-wide) * 3);
   font-size: calc(14px + var(--fn-wide) * 3);
   line-height: 1; }
 .fn-finder-row > .fn-icon:last-child:not(:first-child) { width: calc(12px + var(--fn-wide) * 2);
-  height: calc(12px + var(--fn-wide) * 2); margin-inline-start: auto; color: var(--text-faint); }
+  height: calc(12px + var(--fn-wide) * 2); margin-inline-start: auto; }
+/* Folders stand on a tint of their own. It is an image, so hovering, pressing and the open path colour the row under it, and a
+   selection's fill replaces it. */
+.fn-finder-row[data-kind="folder"] {
+  background-image: linear-gradient(color-mix(in oklch, var(--text-primary) 10%, transparent) 0 0); }
 .fn-finder-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-@media (hover: hover) { .fn-finder-row:hover { background: var(--bg-hover); } }
+@media (hover: hover) { .fn-finder-row:hover { background-color: var(--bg-hover); } }
 .fn-finder-row:focus-visible { outline: 2px solid color-mix(in oklch, var(--accent) 55%, transparent); outline-offset: -2px; }
 /* Like Finder: the selection in the active column is filled with the accent, the path behind it stays a quiet grey. */
-.fn-finder-row[aria-current] { background: var(--bg-selected); }
+.fn-finder-row[aria-current] { background-color: var(--bg-selected); }
 .fn-finder-column:is(.is-active, :focus-within) .fn-finder-row[aria-current] { color: var(--accent-text); background: var(--accent); }
 .fn-finder-column:is(.is-active, :focus-within) .fn-finder-row[aria-current] .fn-icon { color: currentColor; }
 .fn-finder-row.is-selected { color: var(--accent-text); background: var(--accent); }
@@ -922,6 +948,8 @@ span.fn-finder-crumb { cursor: default; }
   font-size: calc(44px + var(--fn-wide) * 8); line-height: 1; }
 .fn-preview-folder-glyph .fn-icon { width: calc(52px + var(--fn-wide) * 8); height: calc(52px + var(--fn-wide) * 8);
   color: var(--text-secondary); stroke-width: 1.2; }
+.fn-preview-folder-glyph img.fn-note-icon { width: calc(52px + var(--fn-wide) * 8); height: calc(52px + var(--fn-wide) * 8);
+  border-radius: 12px; }
 /* The empty state is no text to read, so it takes the whole column and sits in its middle, both ways. */
 .fn-preview-empty { height: 100%; max-width: none; align-content: center; justify-items: center; text-align: center; }
 .fn-preview-empty p { margin: 0; font-size: calc(13px + var(--fn-wide) * 2); }
@@ -956,7 +984,7 @@ span.fn-finder-crumb { cursor: default; }
 .fn-mini-finder-path { display: flex; flex-wrap: wrap; align-items: center; gap: 0 1px; min-width: 0; }
 .fn-mini-finder-path > .fn-icon { width: 11px; height: 11px; color: var(--text-faint); }
 .fn-mini-finder-path .fn-finder-crumb { max-width: 150px; padding: 3px 6px; font-size: 12px; }
-.fn-mini-finder-list { display: grid; gap: 1px; align-content: start; min-height: 0; margin-inline: -4px; padding-inline: 4px;
+.fn-mini-finder-list { display: grid; gap: 2px; align-content: start; min-height: 0; margin-inline: -4px; padding-inline: 4px;
   overflow-y: auto; overscroll-behavior: contain; }
 .fn-mini-finder-list .fn-finder-row[aria-current] { color: var(--accent-text); background: var(--accent); }
 .fn-mini-finder-list .fn-finder-row[aria-current] .fn-icon { color: currentColor; }
@@ -1024,10 +1052,12 @@ span.fn-finder-crumb { cursor: default; }
   /* As in Files: where you are and what you can do on one line, the search field across the line below. */
   .fn-finder-toolbar { flex-wrap: wrap; gap: 6px 0; padding-block: 8px 10px; padding-inline: 10px 8px; }
   .fn-finder-path { flex: 1 1 0; }
+  /* A trip's editor has one button more than fits beside the path. */
+  .fn-finder-toolbar:has(> .fn-add-from-library) > .fn-finder-path { flex-basis: 100%; }
   .fn-finder-path > :not(:nth-last-child(-n+3)) { display: none; }
   .fn-finder-search { flex: 1 0 100%; order: 1; }
-  .fn-finder-toolbar :is(.fn-refresh, .fn-new-note, .fn-sort-button), .fn-new-folder > .fn-icon-button { width: 44px; min-width: 44px;
-    height: 44px; }
+  .fn-finder-toolbar :is(.fn-refresh, .fn-new-note, .fn-add-from-library, .fn-sort-button), .fn-new-folder > .fn-icon-button {
+    width: 44px; min-width: 44px; height: 44px; }
   /* A phone shows one column at a time, like the Files app; the path above walks back up. */
   .fn-finder { height: auto; min-height: 50vh; }
   .fn-finder-column { flex: 1 0 100%; border: 0; }
@@ -1216,14 +1246,80 @@ span.fn-finder-crumb { cursor: default; }
   color-mix(in oklch, var(--accent) 55%, transparent); border-radius: 12px; background: var(--bg-secondary); }
 .fn-embed-title { display: inline-block; margin-bottom: 2px; color: var(--text-secondary); font-size: 12px; font-weight: 600;
   text-decoration: none; }
-.fn-markdown .fn-embed-title { color: var(--text-secondary); text-decoration: none; }
+.fn-rendered .fn-embed-title { color: var(--text-secondary); text-decoration: none; }
 @media (hover: hover) { .fn-markdown .fn-embed-title:hover { color: var(--accent); } }
 .fn-embed-body > :first-child { margin-top: 4px; }
 .fn-embed--locked, .fn-embed--pending, .fn-embed-missing { color: var(--text-muted); font-size: 13px; }
 .fn-embed--locked, .fn-embed--pending { padding-bottom: 12px; }
 /* The editor keeps whitespace as typed; a rendered embed must not, or the gaps between its tags show as blank lines. */
-.fn-md-embed { margin: 2px 0; white-space: normal; cursor: text; }
+/* The editor does not count a block's margins, and would take a click below for one on another line, so they stay inside it. Nor
+   may a button's touch area, which reaches past its text, let the editor scroll sideways. */
+.fn-md-embed, .fn-md-callout { display: flow-root; contain: inline-size; overflow-x: clip; white-space: normal; cursor: text; }
 .fn-md-embed .fn-embed { margin: 6px 0; }
+/* A web link shown as a mention: its site's icon and its title, in the line like any word. */
+:is(.fn-markdown, .fn-embed-body, .fn-md-embed, .fn-md-mention, .fn-md-table, .fn-md-callout) .fn-link-mention { color: var(--text-primary);
+  font-weight: 500; text-decoration: underline; text-decoration-color: color-mix(in oklch, var(--text-primary) 28%, transparent);
+  text-underline-offset: 3px; }
+@media (hover: hover) { .fn-link-mention:hover { text-decoration-color: currentColor !important; } }
+.fn-link-mention:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.fn-md-blank-look { color: var(--text-muted); }
+/* In a list the card starts beside its mark, and so does the notice under it. */
+.fn-md-mention:has(.fn-link-card) { display: inline-block; width: calc(100% - 1.5em); vertical-align: middle; white-space: normal; }
+:is(.fn-markdown li, .fn-md-mention) :is(.fn-link-card, .fn-link-blocked:has(> .fn-link-card) > .fn-blocked) { margin-inline: 0; }
+a img.fn-link-icon { display: inline-block; width: 1em; height: 1em; margin: 0; border-radius: 3px;
+  outline: 0; object-fit: contain; }
+.fn-link-icon { flex: none; width: 1em; height: 1em; vertical-align: -.12em; }
+.fn-link-mention > .fn-link-icon { margin-inline-end: .3em !important; }
+.fn-link-icon--line { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.fn-link-mention > .fn-link-icon--line { color: var(--text-secondary); }
+/* A site not allowed yet: said in a picture's place, and beside a card or mention only while it is pointed at, focused or edited. */
+.fn-blocked .fn-trek-facts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; }
+.fn-blocked button { min-height: 0; margin-block: -4px; padding: 4px 0; border: 0; background: none; color: var(--text-primary);
+  font: inherit; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+.fn-blocked button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.fn-markdown [data-unload] { display: none; }
+.fn-link-blocked { position: relative; }
+.fn-link-blocked:has(> .fn-link-card) { display: block; }
+.fn-link-blocked > .fn-blocked { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: center; gap: 0 12px;
+  box-sizing: border-box; width: fit-content; max-width: 100%; margin: 0 auto 6px; color: var(--text-secondary); font-size: 12px;
+  font-weight: 400; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; cursor: default; }
+/* Beside a mention it is part of the sentence, which would break in two around a line of its own. */
+.fn-link-blocked:not(:has(> .fn-link-card)) > .fn-blocked { display: inline; margin: 0 6px; }
+.fn-link-blocked:not(:has(> .fn-link-card)) .fn-trek-facts { display: inline; }
+.fn-link-blocked:not(:has(> .fn-link-card)) .fn-blocked button { margin-inline-start: 8px; }
+.fn-markdown .fn-link-blocked > .fn-blocked { position: absolute; z-index: 5; inset-block-start: 100%; inset-inline: 0; width: max-content;
+  max-width: min(420px, 80vw); margin: 4px auto 0; padding: 7px 12px; border: 1px solid var(--border-primary); border-radius: 9px;
+  background: var(--bg-card); box-shadow: var(--shadow-md); }
+@media (hover: hover) { .fn-markdown .fn-link-blocked:not(:hover, :focus-within) > .fn-blocked { opacity: 0; pointer-events: none; } }
+/* Nothing hovers by touch, so there the notice stands in the text: under a card, and beside a mention as part of its sentence. */
+@media (hover: none) {
+  .fn-markdown .fn-link-blocked > .fn-blocked { position: static; justify-content: start; width: fit-content; max-width: 100%;
+    margin: 0 0 6px; padding: 0; border: 0; background: none; box-shadow: none; }
+  .fn-markdown .fn-link-blocked:not(:has(> .fn-link-card)) > .fn-blocked { margin-inline: 6px; }
+}
+/* On a line of its own a link is the card a trip item has. A cover fills its end, so the card stays as tall as one without. */
+:is(.fn-link-card, .fn-blocked.fn-trek) { display: block; }
+/* In a table it is no wider than what it says. Its words count for nothing in a column's width (see below), so it sets one. */
+:is(th, td) .fn-blocked { min-width: 12em; white-space: normal; }
+:is(th, td) .fn-blocked .fn-trek-tile { display: none; }
+/* Its words are another site's or a file's and may run long, so they never widen it past a place's card but are cut short. Clamped
+   rather than kept from wrapping: a line that cannot wrap would widen the editor on a phone. */
+.fn-trek:is(.fn-link-card, .fn-blocked, [data-kind="file"]) .fn-trek-text { contain: inline-size; }
+.fn-trek:is(.fn-link-card, .fn-blocked, [data-kind="file"]) .fn-trek-name, .fn-link-card .fn-trek-facts { display: -webkit-box;
+  overflow: hidden; overflow-wrap: anywhere; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.fn-link-card .fn-trek-facts { word-break: break-all; -webkit-line-clamp: 1; }
+.fn-md-embed > p { margin: 0; }
+.fn-link-card .fn-link-icon { width: 18px; height: 18px; }
+.fn-link-card--cover > .fn-trek-main { padding-inline-end: 90px; }
+.fn-link-cover { position: absolute; inset-block: 0; inset-inline-end: 0; display: grid; place-items: center; width: 76px; }
+.fn-trek .fn-link-cover > img { position: absolute; inset: 0; width: 100%; height: 100%; max-width: none; margin: 0; border-radius: 0;
+  outline: 0; object-fit: cover; }
+/* Over a cover of any colour the mark stands on TREK's page colour, not on the picture. */
+.fn-link-cover > .fn-trek-svg { position: relative; box-sizing: border-box; width: 28px; height: 28px; padding: 6px; border-radius: 50%;
+  background: color-mix(in oklch, var(--bg-primary) 86%, transparent); }
+.fn-md-link-waiting { animation: fn-link-waiting 1.2s ease-in-out infinite alternate; }
+@keyframes fn-link-waiting { to { opacity: .45; } }
+@media (prefers-reduced-motion: reduce) { .fn-md-link-waiting { animation: none; opacity: .6; } }
 /* A PDF reads in a frame like an embedded note's, a page at a time; every page opens in a sheet over the page. */
 .fn-pdf { margin: 14px 0; overflow: hidden; border: 1px solid var(--border-primary); border-radius: 12px; background: var(--bg-secondary); }
 .fn-pdf-bar { display: flex; align-items: center; gap: 6px; min-height: 40px; padding-block: 4px; padding-inline: 12px 6px;
@@ -1331,7 +1427,7 @@ a.fn-trek-main:active { background: var(--bg-selected); }
 .fn-trek--missing .fn-trek-name, .fn-trek--missing .fn-trek-tile, .fn-trek--pending .fn-trek-name { color: var(--text-muted); }
 .fn-trek--missing .fn-trek-facts, .fn-trek--pending .fn-trek-facts { color: var(--text-muted); }
 /* In the editor a click puts the caret on the card's line, as with an embed; Mod-click opens it. */
-.fn-md-embed .fn-trek, .fn-md-embed .fn-trek-group { margin: 6px auto; }
+:is(.fn-md-embed, .fn-md-picture, .fn-md-mention) .fn-trek, .fn-md-embed .fn-trek-group { margin: 6px auto; }
 .fn-trek-group > .fn-trek { width: auto; min-width: 0; margin: 0; border: 0; border-radius: 0; background: transparent; }
 .fn-trek-group > .fn-trek + .fn-trek { border-top: 1px solid var(--border-primary); }
 .fn-md-embed .fn-trek a { cursor: text; }
@@ -1373,7 +1469,7 @@ a.fn-trek-main:active { background: var(--bg-selected); }
   .fn-trek-pop, .fn-trek-scrim { animation: none; }
 }
 /* Callouts: a quote tinted by its kind, its icon and title on top; a folding one opens and closes from its title. */
-:is(.fn-markdown, .fn-embed-body, .fn-md-callout) blockquote[data-callout] { margin-inline: 0; padding: 10px 14px;
+.fn-rendered blockquote[data-callout] { margin-inline: 0; padding: 10px 14px;
   border: 1px solid color-mix(in oklch, var(--callout) 26%, transparent); border-radius: 12px;
   background: color-mix(in oklch, var(--callout) 8%, transparent); color: var(--text-primary); }
 [data-callout="note"] { --callout: var(--accent);
@@ -1411,7 +1507,6 @@ M12 15.8v.1'/%3E%3C/svg%3E"); }
 [dir="rtl"] [data-fold="closed"] > [data-callout-title]::after { transform: rotate(90deg); }
 [data-fold="closed"] > :not([data-callout-title]) { display: none; }
 @media (prefers-reduced-motion: reduce) { [data-fold] > [data-callout-title]::after { transition: none; } }
-.fn-md-callout { margin: 6px 0; white-space: normal; cursor: text; }
 /* The outline: a popover of the note's headings under its button, indented by level. */
 .fn-outline { position: relative; }
 .fn-outline-popover { position: absolute; z-index: 15; inset-inline-end: 0; top: calc(100% + 6px); display: grid; width: 260px;
@@ -1483,10 +1578,10 @@ M12 15.8v.1'/%3E%3C/svg%3E"); }
    it. A mouse keeps the compact sizes, which a pointer can hit. */
 @media (pointer: coarse) {
   :is(.fn-icon-button, .fn-comment-tool, .fn-modal-close, .fn-prop-remove, .fn-prop-option-remove, .fn-pdf-button, .fn-toast-action,
-    .fn-trek-map) { position: relative; }
+    .fn-trek-map, .fn-blocked button, .fn-unread button, .fn-library-problem button) { position: relative; }
   :is(.fn-icon-button, .fn-comment-tool, .fn-modal-close, .fn-prop-remove, .fn-prop-option-remove, .fn-pdf-button, .fn-toast-action,
-    .fn-trek-map)::after { content: ''; position: absolute; top: 50%; left: 50%; width: max(100%, 44px); height: max(100%, 44px);
-    translate: -50% -50%; }
+    .fn-trek-map, .fn-blocked button, .fn-unread button, .fn-library-problem button)::after { content: ''; position: absolute;
+    top: 50%; left: 50%; width: max(100%, 44px); height: max(100%, 44px); translate: -50% -50%; }
 }
 /* In the dark theme a layer that floats over the page is lighter than the page, as Apple raises it, since a shadow barely reads
    on dark; a window over a scrim is already set apart. */

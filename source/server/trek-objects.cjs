@@ -1,9 +1,9 @@
 'use strict';
 
-// A trip's places, bookings, days and stays as the cards a snapshot shows for `![[trek:place/12|Name]]`. Every read runs as the
+// A trip's places, bookings, days, stays and files as the cards a snapshot shows for `![[trek:place/12|Name]]`. Every read runs as the
 // reader, so TREK's own membership check applies; a reference resolves only within the trip whose page asks, and only what a
 // card shows leaves the server, never a booking's confirmation number, price or travellers.
-const REF = /^(place|booking|day|stay)\/(\d{1,12})$/;
+const REF = /^(place|booking|day|stay|file)\/(\d{1,12})$/;
 const MAX_REFS = 200;
 const MAX_STOPS = 40;
 
@@ -98,13 +98,20 @@ function stayCard(tripId, stay, days) {
     link: stay.place_id ? plan(tripId, 'place', stay.place_id) : plan(tripId, 'day', stay.start_day_id) };
 }
 
+// A file by its name, kind and size; what is in it is never read.
+function fileCard(tripId, file) {
+  return { ref: `file/${file.id}`, kind: 'file', name: clip(file.original_name || file.filename, 160),
+    type: String(file.mime_type || file.mimetype || ''), size: Number(file.file_size ?? file.size) || 0, link: `/trips/${tripId}/files` };
+}
+
 // Reads only what the asked kinds need: days date everything, and a day also shows its bookings and the night's stay. Days are
 // kept in the plan's order.
 async function load(ctx, tripId, kinds) {
   const wanted = (kind) => kinds.has(kind);
-  const [places, bookings, dayRows, stays] = await Promise.all([
+  const [places, bookings, dayRows, stays, files] = await Promise.all([
     wanted('place') ? ctx.trips.getPlaces(tripId) : [], wanted('booking') || wanted('day') ? ctx.trips.getReservations(tripId) : [],
     ctx.trips.getDays(tripId), wanted('stay') || wanted('day') ? ctx.trips.getAccommodations(tripId) : [],
+    wanted('file') ? ctx.files.list(tripId) : [],
   ]);
   const ordered = rows(dayRows).toSorted((a, b) => (a.day_number ?? 0) - (b.day_number ?? 0));
   const days = new Map(ordered.map((day) => [Number(day.id), day]));
@@ -115,7 +122,7 @@ async function load(ctx, tripId, kinds) {
       if (!scheduled.has(placeId)) scheduled.set(placeId, { day: dayOf(day), time: clock(assignment.assignment_time) });
     }
   }
-  return { places: rows(places), bookings: rows(bookings), days, stays: rows(stays), scheduled };
+  return { places: rows(places), bookings: rows(bookings), days, stays: rows(stays), files: rows(files), scheduled };
 }
 
 function cardsOf(tripId, data, kinds, listing = false) {
@@ -126,6 +133,7 @@ function cardsOf(tripId, data, kinds, listing = false) {
     ...(kinds.has('booking') ? data.bookings.filter((booking) => !listing || !booking.accommodation_id)
       .map((booking) => bookingCard(tripId, booking, data.days)) : []),
     ...data.places.map((place) => placeCard(tripId, place, data.scheduled)),
+    ...data.files.map((file) => fileCard(tripId, file)),
   ];
 }
 
@@ -141,7 +149,7 @@ function createTrekObjects({ fail }) {
 
   // Everything a snapshot editor may insert. A hotel booking already shows as its stay, so it is listed once, as the stay.
   async function list(ctx, tripId) {
-    const kinds = new Set(['place', 'booking', 'day', 'stay']);
+    const kinds = new Set(['place', 'booking', 'day', 'stay', 'file']);
     return { objects: cardsOf(tripId, await load(ctx, tripId, kinds), kinds, true) };
   }
 

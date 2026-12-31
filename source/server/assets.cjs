@@ -117,6 +117,13 @@ function createAssets({ fail }) {
     return row || fail(404, 'This file was deleted.');
   }
 
+  // Which of these a person uploaded themselves.
+  async function madeBy(ctx, userId, sources) {
+    const rows = await ctx.db.query('SELECT id FROM note_assets WHERE owner_id = ? AND id IN (SELECT value FROM json_each(?))', userId,
+      JSON.stringify(sources.map((source) => ASSET_SOURCE.exec(source)?.[1]).filter(Boolean)));
+    return new Set(rows.map((row) => `fieldnotes://asset/${row.id}`));
+  }
+
   // Several uploads in one query, keyed by source; a source that is no upload, or one since deleted, is left out.
   async function readMany(ctx, sources) {
     const ids = sources.map((source) => ASSET_SOURCE.exec(source)?.[1]).filter(Boolean);
@@ -126,7 +133,7 @@ function createAssets({ fail }) {
     return new Map(rows.map((row) => [`fieldnotes://asset/${row.id}`, row]));
   }
 
-  return { referenceOps, track, sweep, upload, read, readMany, isUpload: (source) => ASSET_SOURCE.test(source) };
+  return { referenceOps, track, sweep, upload, read, readMany, madeBy, isUpload: (source) => ASSET_SOURCE.test(source) };
 }
 
-module.exports = { createAssets };
+module.exports = { createAssets, sniff };

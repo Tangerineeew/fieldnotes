@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { Icon } from './icons';
 import { useDismiss } from './popover';
 import type { Translate } from './i18n';
 import { maxIconChars } from '../shared/limits.json';
@@ -37,14 +38,20 @@ async function iconFromFile(file: File): Promise<string> {
   throw new Error('too-large');
 }
 
-export function IconPicker({ icon, onChange, t }: { icon: string | null; onChange: (icon: string | null) => void; t: Translate }) {
-  const [open, setOpen] = useState(false);
+// A note's icon stands above its title and opens the panel over the page. A folder's sits in a form as a field, `id` naming it, and
+// opens the panel between the fields, where a window's edge cannot cut it off.
+export function IconPicker({ icon, onChange, t, folder = false, id, startOpen = false }: {
+  icon: string | null; onChange: (icon: string | null) => void; t: Translate; folder?: boolean; id?: string; startOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(startOpen);
+  const label = folder ? t('Icon', '图标') : t('Note icon', '笔记图标');
   const [custom, setCustom] = useState('');
   const [problem, setProblem] = useState('');
   const root = useRef<HTMLDivElement>(null);
   const file = useRef<HTMLInputElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  useDismiss(open, root, () => setOpen(false), trigger);
+  // A folder's panel takes room in its form: closing on a press elsewhere would move the button being pressed from under it.
+  useDismiss(open && !folder, root, () => setOpen(false), trigger);
   const choose = (next: string | null) => { onChange(next); setOpen(false); setCustom(''); setProblem(''); };
   async function upload(chosen: File | undefined) {
     if (!chosen) return;
@@ -54,25 +61,32 @@ export function IconPicker({ icon, onChange, t }: { icon: string | null; onChang
     }
     if (file.current) file.current.value = '';
   }
-  return <div className="fn-icon-picker" ref={root}>
-    <button ref={trigger} type="button" className={`fn-icon-picker-trigger${icon ? ' has-icon' : ''}`}
+  function applyCustom() {
+    // Mirrors the server rule, so a rejected icon never reaches a live co-editing session.
+    if (/[<>]/.test(custom)) setProblem(t('Icons cannot contain < or >.', '图标不能包含 < 或 >。'));
+    else if (custom.trim()) choose(custom.trim());
+  }
+  // Escape closes the panel alone, not the window or popover it is in.
+  return <div className={`fn-icon-picker${folder ? ' fn-icon-picker--folder' : ''}`} ref={root} onKeyDown={(event) => {
+    if (open && event.key === 'Escape') { event.stopPropagation(); setOpen(false); trigger.current?.focus(); } }}>
+    <button ref={trigger} type="button" id={id} className={`fn-icon-picker-trigger${icon ? ' has-icon' : ''}`}
+      aria-label={icon || folder ? label : undefined}
       aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
-      {icon ? <NoteIcon icon={icon} className="fn-note-icon--large" />
-        : <span className="fn-icon-picker-placeholder">{t('+ Add Icon', '+ 添加图标')}</span>}
+      {icon ? <NoteIcon icon={icon} className={folder ? '' : 'fn-note-icon--large'} />
+        : folder ? <Icon name="folder" /> : <span className="fn-icon-picker-placeholder">{t('+ Add Icon', '+ 添加图标')}</span>}
     </button>
-    {open && <div className="fn-icon-picker-panel" role="dialog" aria-label={t('Note icon', '笔记图标')}>
+    {open && <div className="fn-icon-picker-panel" role="dialog" aria-label={label}>
       <div className="fn-icon-picker-grid">{SUGGESTED.map((emoji) =>
         <button key={emoji} type="button" aria-label={emoji} onClick={() => choose(emoji)}>{emoji}</button>)}</div>
-      <form className="fn-icon-picker-custom" onSubmit={(event) => {
-        event.preventDefault();
-        // Mirrors the server rule, so a rejected icon never reaches a live co-editing session.
-        if (/[<>]/.test(custom)) setProblem(t('Icons cannot contain < or >.', '图标不能包含 < 或 >。'));
-        else if (custom.trim()) choose(custom.trim());
-      }}>
+      {/* Not a form: the picker often sits in one, which Enter here must not send. */}
+      <div className="fn-icon-picker-custom">
         <input className="trek-input" maxLength={16} value={custom} placeholder={t('Any emoji', '任意 emoji')}
-          aria-label={t('Custom emoji', '自定义 emoji')} onChange={(event) => setCustom(event.target.value)} />
-        <button className="trek-btn trek-btn--secondary" disabled={!custom.trim()}>{t('Use', '使用')}</button>
-      </form>
+          aria-label={t('Custom emoji', '自定义 emoji')} onChange={(event) => setCustom(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); applyCustom(); } }} />
+        <button type="button" className="trek-btn trek-btn--secondary" disabled={!custom.trim()} onClick={applyCustom}>
+          {t('Use', '使用')}</button>
+      </div>
       <div className="trek-cluster fn-icon-picker-actions">
         <button type="button" className="trek-btn trek-btn--ghost"
           onClick={() => file.current?.click()}>{t('Upload Image', '上传图片')}</button>

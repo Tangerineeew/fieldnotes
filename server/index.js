@@ -31,6 +31,7 @@ var require_limits = __commonJS({
       maxImageBytes: 4194304,
       maxPdfBytes: 10485760,
       assetBatch: 8,
+      referenceBatch: 100,
       maxContentChars: 2e5,
       maxContentBytes: 5e5,
       maxPropertiesBytes: 32e3,
@@ -41,6 +42,7 @@ var require_limits = __commonJS({
       bodyPartChars: 72e3,
       maxBodyParts: 24,
       maxTitleChars: 160,
+      tripAddBatch: 10,
       maxIconChars: 15e4,
       maxProperties: 30,
       maxPropertyOptions: 30,
@@ -49,6 +51,96 @@ var require_limits = __commonJS({
       maxChecklistItems: 50,
       propertyColors: 8
     };
+  }
+});
+
+// shared/links.cjs
+var require_links = __commonJS({
+  "shared/links.cjs"(exports2, module2) {
+    "use strict";
+    var SHORT = /^\/[\w-]+\/?$/;
+    var SITES = [
+      {
+        site: "youtube",
+        hosts: ["youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"],
+        id: ({ pathname, searchParams }) => pathname === "/watch" ? /^[\w-]{11}$/.exec(searchParams.get("v") || "")?.[0] : /^\/(?:shorts|live|embed)\/([\w-]{11})\/?$/.exec(pathname)?.[1]
+      },
+      { site: "youtube", hosts: ["youtu.be"], id: ({ pathname }) => /^\/([\w-]{11})\/?$/.exec(pathname)?.[1] },
+      {
+        site: "bilibili",
+        hosts: ["bilibili.com", "www.bilibili.com", "m.bilibili.com"],
+        id: ({ pathname }) => /^\/video\/(BV[0-9A-Za-z]{10}|av\d{1,15})\/?$/i.exec(pathname)?.[1]
+      },
+      { site: "bilibili", hosts: ["b23.tv"], short: SHORT },
+      {
+        site: "vimeo",
+        hosts: ["vimeo.com", "www.vimeo.com"],
+        id: ({ pathname }) => /^\/(?:channels\/[\w-]+\/)?(\d{6,12}(?:\/[0-9a-f]{6,20})?)\/?$/.exec(pathname)?.[1]
+      },
+      { site: "vimeo", hosts: ["player.vimeo.com"], id: ({ pathname }) => /^\/video\/(\d{6,12})\/?$/.exec(pathname)?.[1] },
+      {
+        site: "douyin",
+        hosts: ["douyin.com", "www.douyin.com", "www.iesdouyin.com"],
+        id: ({ pathname, searchParams }) => /^(?:\/share)?\/video\/(\d{10,25})\/?$/.exec(pathname)?.[1] || /^\d{10,25}$/.exec(searchParams.get("modal_id") || "")?.[0]
+      },
+      // A post of pictures, about which Douyin tells nothing.
+      {
+        site: "douyin",
+        hosts: ["douyin.com", "www.douyin.com", "www.iesdouyin.com"],
+        video: false,
+        short: /^(?:\/share)?\/note\/\d{10,25}\/?$/
+      },
+      { site: "douyin", hosts: ["v.douyin.com"], short: SHORT },
+      {
+        site: "tiktok",
+        hosts: ["tiktok.com", "www.tiktok.com", "m.tiktok.com"],
+        id: ({ pathname }) => /^\/@[\w.-]+\/video\/(\d{10,25})\/?$/.exec(pathname)?.[1]
+      },
+      {
+        site: "tiktok",
+        hosts: ["tiktok.com", "www.tiktok.com", "m.tiktok.com"],
+        video: false,
+        id: ({ pathname }) => /^\/@[\w.-]+\/photo\/(\d{10,25})\/?$/.exec(pathname)?.[1]
+      },
+      { site: "tiktok", hosts: ["tiktok.com", "www.tiktok.com"], short: /^\/t\/[\w-]+\/?$/ },
+      { site: "tiktok", hosts: ["vm.tiktok.com", "vt.tiktok.com"], short: SHORT },
+      {
+        site: "xiaohongshu",
+        hosts: ["xiaohongshu.com", "www.xiaohongshu.com", "xhslink.com", "xhslink.cn", "www.rednote.com"],
+        short: /^/,
+        video: false
+      }
+    ];
+    function webAddress(raw) {
+      try {
+        const url = new URL(raw);
+        return /^https?:$/.test(url.protocol) && !url.username && !url.password ? url : null;
+      } catch {
+        return null;
+      }
+    }
+    function siteOf(raw) {
+      const url = webAddress(raw);
+      if (!url || url.port) return null;
+      for (const { site, hosts, id: id2, short, video = true } of SITES) {
+        if (!hosts.includes(url.hostname)) continue;
+        const found = short ? null : id2(url);
+        if (found || short?.test(url.pathname)) return { site, id: found, video };
+      }
+      return null;
+    }
+    function previewKey(raw) {
+      const url = webAddress(raw);
+      if (!url) return null;
+      url.hash = "";
+      return url.href;
+    }
+    var STYLED_LINK = /\]\(<?(https?:\/\/[^\s<>]{1,2048})>?\s+["'(](?:mention|bookmark|embed)["')]\s*\)/gi;
+    var styledLinks = (content) => [...new Set([...String(content).matchAll(STYLED_LINK)].map((match) => previewKey(match[1])).filter(Boolean))];
+    var imagePattern = /!\[((?:(?!!\[)[^\]])*)\]\(((?:(?!\]\()[^)\s])+)(?:\s+["'](?:(?!\]\()[^)])*["'])?\)/g;
+    var wikilinkPattern = /\[\[((?:(?!\[\[)[^\]|\n])+)(?:\|((?:(?!\[\[)[^\]\n])*))?\]\]/g;
+    var linkPattern = /!?\[([^[\]]*)\]\((?:(?!\]\()[^)])*\)/g;
+    module2.exports = { siteOf, previewKey, styledLinks, imagePattern, wikilinkPattern, linkPattern };
   }
 });
 
@@ -194,6 +286,14 @@ var require_assets = __commonJS({
         const [row] = await ctx.db.query("SELECT mimetype, size, content_base64 FROM note_assets WHERE id = ?", match[1]);
         return row || fail(404, "This file was deleted.");
       }
+      async function madeBy(ctx, userId, sources) {
+        const rows = await ctx.db.query(
+          "SELECT id FROM note_assets WHERE owner_id = ? AND id IN (SELECT value FROM json_each(?))",
+          userId,
+          JSON.stringify(sources.map((source) => ASSET_SOURCE.exec(source)?.[1]).filter(Boolean))
+        );
+        return new Set(rows.map((row) => `fieldnotes://asset/${row.id}`));
+      }
       async function readMany(ctx, sources) {
         const ids = sources.map((source) => ASSET_SOURCE.exec(source)?.[1]).filter(Boolean);
         if (!ids.length) return /* @__PURE__ */ new Map();
@@ -201,9 +301,566 @@ var require_assets = __commonJS({
       WHERE id IN (SELECT value FROM json_each(?))`, JSON.stringify(ids));
         return new Map(rows.map((row) => [`fieldnotes://asset/${row.id}`, row]));
       }
-      return { referenceOps, track, sweep, upload, read, readMany, isUpload: (source) => ASSET_SOURCE.test(source) };
+      return { referenceOps, track, sweep, upload, read, readMany, madeBy, isUpload: (source) => ASSET_SOURCE.test(source) };
     }
-    module2.exports = { createAssets };
+    module2.exports = { createAssets, sniff };
+  }
+});
+
+// server/fetch.cjs
+var require_fetch = __commonJS({
+  "server/fetch.cjs"(exports2, module2) {
+    "use strict";
+    var dns = require("node:dns/promises");
+    var https = require("node:https");
+    var { isIP } = require("node:net");
+    var bareHost = (name) => String(name).toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+    var hostNotAllowed = "Image host is not allowed. Paste the image itself, or ask an admin to allow this host.";
+    var TIMEOUT_MS = 6e3;
+    var TREK_HOST = /^(?:\*\.[a-z0-9-]+(?:\.[a-z0-9-]+)+|[a-z0-9-]+(?:\.[a-z0-9-]+)*)$/;
+    var REGISTRY = /(?:^|\.)(?:ac|co|com|edu|go|gob|gouv|gov|ne|net|or|org)\.[a-z]{2}$/;
+    var SHARED = new RegExp(`(?:^|\\.)(?:${[
+      "github.io",
+      "amazonaws.com",
+      "amazonaws.com.cn",
+      "cloudfront.net",
+      "akamaihd.net",
+      "akamaized.net",
+      "fastly.net",
+      "b-cdn.net",
+      "azureedge.net",
+      "azurefd.net",
+      "azurewebsites.net",
+      "windows.net",
+      "googleapis.com",
+      "googleusercontent.com",
+      "appspot.com",
+      "firebaseapp.com",
+      "herokuapp.com",
+      "digitaloceanspaces.com",
+      "aliyuncs.com",
+      "myqcloud.com",
+      "blogspot.com",
+      "wordpress.com",
+      "wixsite.com",
+      "myshopify.com"
+    ].join("|").replaceAll(".", "\\.")})$`);
+    function allowance(host) {
+      const name = host.toLowerCase();
+      const labels = name.split(".");
+      const registry = REGISTRY.test(name);
+      let site = [];
+      if (registry) site = labels.slice(-3);
+      else if (/^[a-z0-9-]{3,}\.(?:com|net|org)$/.test(labels.slice(-2).join("."))) site = labels.slice(-2);
+      else if (labels[0] === "www") site = labels.slice(1);
+      const whole = site.length > (registry ? 2 : 1) && site[0] !== "www" && !SHARED.test(name);
+      const allowed = whole ? `*.${site.join(".")}` : name;
+      return TREK_HOST.test(allowed) ? allowed : null;
+    }
+    function createFetch({ fail }) {
+      function ipv4Number(address) {
+        return address.split(".").reduce((value, part) => value << 8 | Number(part), 0) >>> 0;
+      }
+      function inIpv4Range(address, network, prefix) {
+        const mask = prefix === 0 ? 0 : 4294967295 << 32 - prefix >>> 0;
+        return (ipv4Number(address) & mask) === (ipv4Number(network) & mask);
+      }
+      function ipv6Number(address) {
+        const expanded = address.includes(".") ? address.replace(/([^:]+)$/, (_match, ipv4) => {
+          const parts = ipv4.split(".").map(Number);
+          if (parts.length !== 4 || parts.some((part) => part < 0 || part > 255)) return "";
+          return `${(parts[0] << 8 | parts[1]).toString(16)}:${(parts[2] << 8 | parts[3]).toString(16)}`;
+        }) : address;
+        const halves = expanded.split("::");
+        const left = halves[0] ? halves[0].split(":") : [];
+        const right = halves[1] ? halves[1].split(":") : [];
+        const missing = 8 - left.length - right.length;
+        if (missing < 0 || halves.length === 1 && missing !== 0) return null;
+        const groups = [...left, ...Array(missing).fill("0"), ...right];
+        if (groups.length !== 8 || groups.some((group) => !/^[0-9a-f]{1,4}$/i.test(group))) return null;
+        return groups.reduce((value, group) => value << 16n | BigInt(`0x${group}`), 0n);
+      }
+      function isPublicAddress(address) {
+        if (isIP(address) === 4) {
+          const blocked = [
+            ["0.0.0.0", 8],
+            ["10.0.0.0", 8],
+            ["100.64.0.0", 10],
+            ["127.0.0.0", 8],
+            ["169.254.0.0", 16],
+            ["172.16.0.0", 12],
+            ["192.0.0.0", 24],
+            ["192.0.2.0", 24],
+            ["192.88.99.0", 24],
+            ["192.168.0.0", 16],
+            ["198.18.0.0", 15],
+            ["198.51.100.0", 24],
+            ["203.0.113.0", 24],
+            ["224.0.0.0", 4],
+            ["240.0.0.0", 4]
+          ];
+          return !blocked.some(([network, prefix]) => inIpv4Range(address, network, prefix));
+        }
+        if (isIP(address) !== 6) return false;
+        const value = ipv6Number(address);
+        if (value === null || value >> 125n !== 1n) return false;
+        const inRange = (network, prefix) => {
+          const shift = BigInt(128 - prefix);
+          return value >> shift === ipv6Number(network) >> shift;
+        };
+        return !inRange("2001:db8::", 32) && !inRange("2001::", 23) && !inRange("2002::", 16) && !inRange("3fff::", 20);
+      }
+      function externalUrl(raw, base) {
+        let url;
+        try {
+          url = new URL(raw, base);
+        } catch {
+          fail(400, "Invalid image URL.");
+        }
+        if (url.protocol !== "https:" || url.username || url.password) fail(400, "Only credential-free HTTPS images are allowed.");
+        const host = bareHost(url.hostname);
+        if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || isIP(host) && !isPublicAddress(host)) {
+          fail(400, "Private image hosts are not allowed.");
+        }
+        return url;
+      }
+      const refused = (error, name) => {
+        if (!/^egress:.* is not in the plugin's declared hosts$/.test(error?.message)) return;
+        const host = allowance(name);
+        fail(403, hostNotAllowed, host ? { host } : void 0);
+      };
+      async function resolvePublicHost(url, signal) {
+        const host = bareHost(url.hostname);
+        if (isIP(host)) return [{ address: host, family: isIP(host) }];
+        let addresses;
+        try {
+          signal.throwIfAborted();
+          addresses = await Promise.race([
+            dns.lookup(host, { all: true, verbatim: true }),
+            new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))
+          ]);
+        } catch (error) {
+          refused(error, host);
+          fail(502, "Image host could not be resolved.");
+        }
+        if (!addresses.length || addresses.some(({ address, family }) => !isPublicAddress(address) || isIP(address) !== family)) {
+          fail(400, "Private image hosts are not allowed.");
+        }
+        return addresses;
+      }
+      function pinnedLookup(url, addresses) {
+        const expectedHost = bareHost(url.hostname);
+        return (hostname, options, callback) => {
+          if (typeof options === "function") {
+            callback = options;
+            options = {};
+          }
+          if (bareHost(hostname) !== expectedHost) return callback(new Error("Unexpected image host lookup."));
+          const selected = options.family ? addresses.filter((entry) => entry.family === options.family) : addresses;
+          if (!selected.length)
+            return callback(Object.assign(new Error("No pinned address for requested family."), { code: "EAI_ADDRFAMILY" }));
+          if (options.all) return callback(null, selected);
+          return callback(null, selected[0].address, selected[0].family);
+        };
+      }
+      function request(url, addresses, headers, signal) {
+        const host = bareHost(url.hostname);
+        const options = { agent: false, headers, signal };
+        if (!isIP(host)) {
+          options.lookup = pinnedLookup(url, addresses);
+          options.servername = host;
+        }
+        return new Promise((resolve, reject) => {
+          const sent = https.request(url, options, resolve);
+          sent.once("error", reject);
+          sent.end();
+        }).catch((error) => {
+          refused(error, host);
+          fail(502, "Image could not be loaded.");
+        });
+      }
+      async function readBody(response, maxBytes, cut) {
+        const chunks = [];
+        let size2 = 0;
+        try {
+          for await (const chunk of response) {
+            chunks.push(chunk);
+            size2 += chunk.length;
+            if (size2 > maxBytes) {
+              response.destroy();
+              break;
+            }
+          }
+        } catch {
+          fail(502, "Image could not be loaded.");
+        }
+        if (size2 > maxBytes && !cut) fail(415, "Image exceeds the size limit.");
+        return Buffer.concat(chunks, Math.min(size2, maxBytes));
+      }
+      async function fetchPublic(raw, {
+        accept,
+        types,
+        maxBytes,
+        cut = false,
+        headers = {},
+        until = null,
+        signal = AbortSignal.timeout(TIMEOUT_MS)
+      }) {
+        let url = externalUrl(raw);
+        for (let redirects = 0; redirects <= 3; redirects += 1) {
+          const response = await request(url, await resolvePublicHost(url, signal), { accept, ...headers }, signal);
+          if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
+            const location2 = response.headers.location;
+            response.destroy();
+            if (!location2 || redirects === 3) fail(502, "Image redirect limit reached.");
+            url = externalUrl(location2, url);
+            if (until?.(url)) return { url };
+            continue;
+          }
+          if (response.statusCode < 200 || response.statusCode >= 300) {
+            response.destroy();
+            fail(502, "Image could not be loaded.");
+          }
+          const contentType = String(response.headers["content-type"] || "").toLowerCase();
+          const type = contentType.split(";")[0].trim();
+          const length2 = Number(response.headers["content-length"] || 0);
+          if (!types.has(type) || !cut && length2 > maxBytes) {
+            response.destroy();
+            fail(415, "Unsupported image.");
+          }
+          return { url, type, contentType, bytes: await readBody(response, maxBytes, cut) };
+        }
+        fail(502, "Image could not be loaded.");
+      }
+      return fetchPublic;
+    }
+    module2.exports = { allowance, createFetch, TIMEOUT_MS };
+  }
+});
+
+// server/previews.cjs
+var require_previews = __commonJS({
+  "server/previews.cjs"(exports2, module2) {
+    "use strict";
+    var { previewKey, siteOf } = require_links();
+    var { sniff } = require_assets();
+    var { TIMEOUT_MS } = require_fetch();
+    var { assetBatch, maxImageBytes } = require_limits();
+    var PAGE_TYPES = /* @__PURE__ */ new Set(["text/html", "application/xhtml+xml"]);
+    var JSON_TYPES = /* @__PURE__ */ new Set(["application/json"]);
+    var PICTURE_TYPES = /* @__PURE__ */ new Set([
+      "image/png",
+      "image/jpeg",
+      "image/gif",
+      "image/webp",
+      "image/avif",
+      "image/x-icon",
+      "image/vnd.microsoft.icon"
+    ]);
+    var PAGE_BYTES = 512 * 1024;
+    var JSON_BYTES = 64 * 1024;
+    var COVER_BYTES = 256 * 1024;
+    var ICON_BYTES = 32 * 1024;
+    var TAG_CHARS = 4096;
+    var MAX_TAGS = 300;
+    var STORED_BYTES = 16 * 1024 * 1024;
+    var UNUSED_GRACE_MS = 24 * 60 * 60 * 1e3;
+    var PICTURE_FRESH_MS = 60 * 60 * 1e3;
+    var pictureChars = (bytes) => bytes * 4 / 3;
+    var AHEAD = Math.floor(STORED_BYTES / pictureChars(maxImageBytes));
+    var SCAN_CHARS = 4 * 1024 * 1024;
+    var HEADERS = { "user-agent": "Mozilla/5.0 (compatible; Fieldnotes link preview)" };
+    var ENTITIES = {
+      amp: "&",
+      lt: "<",
+      gt: ">",
+      quot: '"',
+      apos: "'",
+      nbsp: " ",
+      hellip: "\u2026",
+      mdash: "\u2014",
+      ndash: "\u2013",
+      middot: "\xB7",
+      lsquo: "\u2018",
+      rsquo: "\u2019",
+      ldquo: "\u201C",
+      rdquo: "\u201D",
+      laquo: "\xAB",
+      raquo: "\xBB",
+      bull: "\u2022",
+      copy: "\xA9",
+      reg: "\xAE",
+      trade: "\u2122"
+    };
+    var decodeEntities = (value) => value.replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|([a-z]{2,8}));/gi, (match, decimal, hex, name) => {
+      if (name) return ENTITIES[name.toLowerCase()] ?? match;
+      const code = decimal ? Number(decimal) : parseInt(hex, 16);
+      return code > 0 && code <= 1114111 && !(code >= 55296 && code <= 57343) ? String.fromCodePoint(code) : " ";
+    });
+    var plain = (value, max2) => {
+      const line = String(value ?? "").replace(/[\p{Cc}\p{Co}\p{Cs}\u202a-\u202e\u2066-\u2069]/gu, " ").replace(/\s+/g, " ").trim();
+      const chars = Array.from(line);
+      return chars.length > max2 ? `${chars.slice(0, max2 - 1).join("").trimEnd()}\u2026` : line;
+    };
+    function decodePage(bytes, contentType) {
+      const named = /charset=["']?([\w-]+)/i;
+      const charset = named.exec(contentType)?.[1] || named.exec(bytes.subarray(0, 2048).toString("latin1"))?.[1] || "utf-8";
+      try {
+        return new TextDecoder(charset).decode(bytes);
+      } catch {
+        return new TextDecoder().decode(bytes);
+      }
+    }
+    function pageFields(html) {
+      const meta = {};
+      const icons = [];
+      let title = "";
+      let tags = 0;
+      for (let at = html.indexOf("<"); at >= 0 && tags < MAX_TAGS; at = html.indexOf("<", at + 1)) {
+        const kind = /^<(meta|link|title)(?=[\s/>])/i.exec(html.slice(at, at + 8))?.[1].toLowerCase();
+        if (!kind) continue;
+        tags += 1;
+        const slice = html.slice(at, at + TAG_CHARS);
+        if (kind === "title") {
+          title ||= /^<title[^>]*>([^<]*)/i.exec(slice)?.[1] || "";
+          continue;
+        }
+        const tag = /^<(?:[^>"']|"[^"]*"|'[^']*')*>/.exec(slice)?.[0];
+        if (!tag) continue;
+        const attributes = Object.fromEntries([...tag.matchAll(/(?<![\w:-])([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g)].map(([, name, double, single, bare]) => [name.toLowerCase(), decodeEntities(double ?? single ?? bare)]));
+        if (kind === "meta") meta[(attributes.property || attributes.name || "").toLowerCase()] ??= attributes.content;
+        else if (attributes.href && /(?:^|\s)(?:apple-touch-)?icon(?:\s|$)/i.test(attributes.rel || "") && !/svg/i.test(`${attributes.type} ${attributes.href}`)) icons.push(attributes.href);
+      }
+      return {
+        title: meta["og:title"] || meta["twitter:title"] || decodeEntities(title),
+        description: meta["og:description"] || meta.description || meta["twitter:description"],
+        image: meta["og:image:secure_url"] || meta["og:image"] || meta["twitter:image"],
+        icon: icons[0]
+      };
+    }
+    var SOURCES = {
+      youtube: ({ id: id2 }) => ({
+        url: `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(
+          `https://www.youtube.com/watch?v=${id2}`
+        )}`,
+        fields: ({ title }) => ({ title, image: `https://i.ytimg.com/vi/${id2}/hqdefault.jpg` })
+      }),
+      vimeo: ({ id: id2 }) => ({
+        url: `https://vimeo.com/api/oembed.json?width=480&url=${encodeURIComponent(`https://vimeo.com/${id2}`)}`,
+        fields: ({ title, thumbnail_url: image }) => ({ title, image })
+      }),
+      douyin: ({ id: id2 }) => ({
+        url: `https://open.douyin.com/api/douyin/v1/video/get_iframe_by_video?video_id=${id2}`,
+        fields: ({ data }) => ({ title: data?.video_title })
+      }),
+      // Its oEmbed gives neither. This address does, for videos and photo posts alike; the page is half a megabyte.
+      tiktok: ({ id: id2 }) => ({
+        url: `https://www.tiktok.com/@/video/${id2}`,
+        maxBytes: 2 * PAGE_BYTES,
+        data: /<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]{0,200}>([^]*?)<\/script>/,
+        fields: ({ __DEFAULT_SCOPE__: { "webapp.video-detail": { itemInfo: { itemStruct: { desc, video } }, shareMeta } } }) => ({ title: desc || shareMeta?.title, image: video?.zoomCover?.["480"] || video?.cover })
+      })
+    };
+    function createPreviews({ fail, fetchPublic, shownIn }) {
+      async function picture(address, maxBytes, signal) {
+        const { bytes } = await fetchPublic(address, { accept: "image/*", types: PICTURE_TYPES, maxBytes, headers: HEADERS, signal });
+        const type = bytes.subarray(0, 4).equals(Buffer.from([0, 0, 1, 0])) ? "image/x-icon" : sniff(bytes);
+        return type?.startsWith("image/") ? `data:${type};base64,${bytes.toString("base64")}` : fail(415, "Unsupported image.");
+      }
+      async function siteFields(known, address, signal) {
+        let found = known;
+        if (!SOURCES[found.site]) return null;
+        if (!found.id && found.video) {
+          const { url } = await fetchPublic(address, {
+            accept: "*/*",
+            types: PAGE_TYPES,
+            maxBytes: 0,
+            headers: HEADERS,
+            signal,
+            until: (next) => {
+              const at = siteOf(next.href);
+              return at?.id || at?.video === false;
+            }
+          });
+          found = siteOf(url.href);
+        }
+        const source = found?.id && SOURCES[found.site]?.(found);
+        if (!source) return null;
+        const { data, maxBytes = JSON_BYTES } = source;
+        const { bytes } = await fetchPublic(source.url, {
+          accept: data ? "text/html" : "application/json",
+          types: data ? PAGE_TYPES : JSON_TYPES,
+          maxBytes,
+          headers: HEADERS,
+          signal
+        });
+        const text = bytes.toString("utf8");
+        return source.fields(JSON.parse(data ? data.exec(text)[1] : text));
+      }
+      async function look(address) {
+        const signal = AbortSignal.timeout(TIMEOUT_MS);
+        const known = siteOf(address);
+        let blocked = null;
+        const refused = (error) => {
+          blocked ??= error.params?.host ?? null;
+          return null;
+        };
+        try {
+          let fields;
+          let base = address;
+          if (known) fields = await siteFields(known, address, signal);
+          else {
+            const page = await fetchPublic(
+              address,
+              { accept: "text/html", types: PAGE_TYPES, maxBytes: PAGE_BYTES, cut: true, headers: HEADERS, signal }
+            );
+            base = page.url.href;
+            fields = pageFields(decodePage(page.bytes, page.contentType));
+            fields.icon ||= "/favicon.ico";
+          }
+          if (!fields) return null;
+          const shown = async (at, maxBytes) => at ? picture(new URL(at, base).href, maxBytes, signal) : null;
+          const [image, icon] = await Promise.all([
+            shown(fields.image, COVER_BYTES).catch(refused),
+            shown(fields.icon, ICON_BYTES).catch(() => null)
+          ]);
+          const preview = { title: plain(fields.title, 200), description: plain(fields.description, 300), image, icon, blocked };
+          return preview.title || preview.image ? preview : null;
+        } catch (error) {
+          refused(error);
+          return blocked && { title: "", description: "", image: null, icon: null, blocked };
+        }
+      }
+      async function shownUrls(ctx) {
+        const urls = /* @__PURE__ */ new Set();
+        for (const table of ["notes", "trip_note_snapshots", "note_versions"]) {
+          for (let from2 = 0, chars = SCAN_CHARS; chars >= SCAN_CHARS; ) {
+            const rows = await ctx.db.query(`SELECT at, content FROM (SELECT rowid AS at, content,
+          SUM(length(content)) OVER (ORDER BY rowid) - length(content) AS ahead FROM ${table}
+          WHERE rowid > ? AND instr(content, '](') > 0) WHERE ahead < ?`, from2, SCAN_CHARS);
+            for (const { content } of rows) for (const url of shownIn(content)) urls.add(url);
+            chars = rows.reduce((total, { content }) => total + content.length, 0);
+            from2 = rows.at(-1)?.at;
+          }
+        }
+        return urls;
+      }
+      const quietly = (clean) => clean().catch((error) => console.error("[Fieldnotes] preview cache:", error.stack));
+      const sweep = (ctx) => quietly(async () => {
+        const before = new Date(Date.now() - UNUSED_GRACE_MS).toISOString();
+        if (!(await ctx.db.query("SELECT 1 FROM link_previews WHERE checked_at < ? LIMIT 1", before)).length) return;
+        const shown = JSON.stringify([...await shownUrls(ctx)]);
+        await ctx.db.tx([
+          { sql: "DELETE FROM link_previews WHERE checked_at < ? AND url NOT IN (SELECT value FROM json_each(?))", args: [before, shown] },
+          {
+            sql: "UPDATE link_previews SET checked_at = ? WHERE url IN (SELECT value FROM json_each(?))",
+            args: [(/* @__PURE__ */ new Date()).toISOString(), shown]
+          }
+        ]);
+      });
+      async function forget(ctx, erase) {
+        let before = /* @__PURE__ */ new Set();
+        await quietly(async () => {
+          before = await shownUrls(ctx);
+        });
+        await erase();
+        await quietly(async () => {
+          const after = await shownUrls(ctx);
+          await ctx.db.exec(
+            "DELETE FROM link_previews WHERE url IN (SELECT value FROM json_each(?))",
+            JSON.stringify([...before].filter((url) => !after.has(url)))
+          );
+        });
+      }
+      async function store(ctx, found, retried = []) {
+        const at = (/* @__PURE__ */ new Date()).toISOString();
+        const rows = [...found].map(([url, { title, description, image, icon, blocked }]) => [
+          url,
+          title,
+          description,
+          image,
+          icon,
+          blocked,
+          Buffer.byteLength([url, title, description, image, icon].join("")),
+          at,
+          at
+        ]);
+        await ctx.db.tx([
+          ...rows.length ? [{ sql: `INSERT OR REPLACE INTO link_previews (url, title, description, image, icon, blocked, bytes, fetched_at,
+        checked_at) VALUES ${rows.map(() => "(?, ?, ?, ?, ?, ?, ?, ?, ?)").join(", ")}`, args: rows.flat() }] : [],
+          ...retried.length ? [{
+            sql: "UPDATE link_previews SET fetched_at = ? WHERE url IN (SELECT value FROM json_each(?))",
+            args: [at, JSON.stringify(retried)]
+          }] : [],
+          { sql: `DELETE FROM link_previews WHERE url IN (SELECT url FROM (SELECT url,
+          SUM(bytes) OVER (ORDER BY title = '', fetched_at DESC, url) AS kept FROM link_previews) WHERE kept > ?)`, args: [STORED_BYTES] }
+        ]);
+        await sweep(ctx);
+      }
+      async function read(ctx, urls) {
+        if (!urls.length) return {};
+        const rows = await ctx.db.query(`SELECT url, title, description, image, icon, blocked FROM link_previews
+      WHERE url IN (SELECT value FROM json_each(?))`, JSON.stringify(urls));
+        return Object.fromEntries(rows.map(({ url, ...preview }) => [url, preview]));
+      }
+      async function fetch(ctx, raw) {
+        const url = previewKey(raw) || fail(400, "Invalid value: {field}.", { field: "link" });
+        const found = await look(url);
+        if (!found?.title && !found?.image) {
+          const kept = await read(ctx, [url]);
+          if (!found || kept[url]?.title || kept[url]?.image) return kept;
+        }
+        await store(ctx, /* @__PURE__ */ new Map([[url, found]]));
+        return { [url]: found };
+      }
+      async function pictures(ctx, sources, { room, signal = AbortSignal.timeout(TIMEOUT_MS) }) {
+        const found = /* @__PURE__ */ new Map();
+        const fetched = /* @__PURE__ */ new Map();
+        const retried = [];
+        let chars = 0;
+        if (!sources.length) return found;
+        const rows = await ctx.db.query(`SELECT url, image, fetched_at FROM link_previews
+      WHERE image IS NOT NULL AND url IN (SELECT value FROM json_each(?))`, JSON.stringify(sources.map(previewKey)));
+        const kept = new Map(rows.map((row) => [row.url, row]));
+        const shows = (source, data) => {
+          found.set(source, { data });
+          chars += data.length;
+        };
+        const load = async (source) => {
+          const url = previewKey(source);
+          try {
+            const image = await picture(source, maxImageBytes, signal);
+            shows(source, image);
+            fetched.set(url, { title: "", description: "", image, icon: null, blocked: null });
+          } catch (error) {
+            if (!kept.has(url)) {
+              found.set(source, { error });
+              return;
+            }
+            shows(source, kept.get(url).image);
+            retried.push(url);
+          }
+        };
+        const oldest = new Date(Date.now() - PICTURE_FRESH_MS).toISOString();
+        const due = [];
+        for (const source of sources) {
+          const row = kept.get(previewKey(source));
+          if (row?.fetched_at > oldest) shows(source, row.image);
+          else due.push(source);
+        }
+        for (let at = 0; at < due.length && chars < room && !signal.aborted; at += assetBatch) {
+          const batch = due.slice(at, at + assetBatch);
+          const loading = batch.splice(0, AHEAD).map(load);
+          if (AHEAD * pictureChars(maxImageBytes) > room - chars) await Promise.race(loading);
+          if (chars < room && !signal.aborted) loading.push(...batch.map(load));
+          await Promise.all(loading);
+        }
+        if (fetched.size || retried.length) await quietly(() => store(ctx, fetched, retried));
+        return found;
+      }
+      return { read, fetch, forget, pictures };
+    }
+    module2.exports = { createPreviews };
   }
 });
 
@@ -212,10 +869,11 @@ var require_search = __commonJS({
   "server/search.cjs"(exports2, module2) {
     "use strict";
     var { UUID } = require_common();
+    var { linkPattern, wikilinkPattern } = require_links();
     var SNIPPET_CHARS = 90;
     var LEAD_CHARS = 12;
     var LEADING_ID = new RegExp(`^${UUID}`, "i");
-    var readable = (content) => String(content).replace(/!?\[\[([^\]|\n]+)(?:\|([^\]\n]*))?\]\]/g, (_match, target, label) => label || (LEADING_ID.test(target) ? "" : target)).replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/<[^>]+>/g, "");
+    var readable = (content) => String(content).replace(new RegExp(`!?${wikilinkPattern.source}`, "g"), (_match, target, label) => label || (LEADING_ID.test(target) ? "" : target)).replace(linkPattern, "$1").replace(/<[^<>]+>/g, "");
     function snippetOf(text, term) {
       const at = text.toLocaleLowerCase().indexOf(term);
       if (at < 0) return null;
@@ -257,7 +915,7 @@ var require_search = __commonJS({
 var require_trek_objects = __commonJS({
   "server/trek-objects.cjs"(exports2, module2) {
     "use strict";
-    var REF = /^(place|booking|day|stay)\/(\d{1,12})$/;
+    var REF = /^(place|booking|day|stay|file)\/(\d{1,12})$/;
     var MAX_REFS = 200;
     var MAX_STOPS = 40;
     var clip = (value, size2) => {
@@ -388,13 +1046,24 @@ var require_trek_objects = __commonJS({
         link: stay.place_id ? plan(tripId, "place", stay.place_id) : plan(tripId, "day", stay.start_day_id)
       };
     }
+    function fileCard(tripId, file) {
+      return {
+        ref: `file/${file.id}`,
+        kind: "file",
+        name: clip(file.original_name || file.filename, 160),
+        type: String(file.mime_type || file.mimetype || ""),
+        size: Number(file.file_size ?? file.size) || 0,
+        link: `/trips/${tripId}/files`
+      };
+    }
     async function load(ctx, tripId, kinds) {
       const wanted = (kind) => kinds.has(kind);
-      const [places, bookings, dayRows, stays] = await Promise.all([
+      const [places, bookings, dayRows, stays, files] = await Promise.all([
         wanted("place") ? ctx.trips.getPlaces(tripId) : [],
         wanted("booking") || wanted("day") ? ctx.trips.getReservations(tripId) : [],
         ctx.trips.getDays(tripId),
-        wanted("stay") || wanted("day") ? ctx.trips.getAccommodations(tripId) : []
+        wanted("stay") || wanted("day") ? ctx.trips.getAccommodations(tripId) : [],
+        wanted("file") ? ctx.files.list(tripId) : []
       ]);
       const ordered = rows(dayRows).toSorted((a, b) => (a.day_number ?? 0) - (b.day_number ?? 0));
       const days = new Map(ordered.map((day) => [Number(day.id), day]));
@@ -405,7 +1074,7 @@ var require_trek_objects = __commonJS({
           if (!scheduled.has(placeId)) scheduled.set(placeId, { day: dayOf(day), time: clock(assignment.assignment_time) });
         }
       }
-      return { places: rows(places), bookings: rows(bookings), days, stays: rows(stays), scheduled };
+      return { places: rows(places), bookings: rows(bookings), days, stays: rows(stays), files: rows(files), scheduled };
     }
     function cardsOf(tripId, data, kinds, listing = false) {
       const stays = data.stays.map((stay) => stayCard(tripId, stay, data.days));
@@ -413,7 +1082,8 @@ var require_trek_objects = __commonJS({
         ...kinds.has("day") ? [...data.days.values()].map((day) => dayCard(tripId, day, data.bookings, stays)) : [],
         ...kinds.has("stay") ? stays : [],
         ...kinds.has("booking") ? data.bookings.filter((booking) => !listing || !booking.accommodation_id).map((booking) => bookingCard(tripId, booking, data.days)) : [],
-        ...data.places.map((place) => placeCard(tripId, place, data.scheduled))
+        ...data.places.map((place) => placeCard(tripId, place, data.scheduled)),
+        ...data.files.map((file) => fileCard(tripId, file))
       ];
     }
     function createTrekObjects({ fail }) {
@@ -426,7 +1096,7 @@ var require_trek_objects = __commonJS({
         return { objects: cardsOf(tripId, await load(ctx, tripId, kinds), kinds).filter((card) => wanted.has(card.ref)) };
       }
       async function list(ctx, tripId) {
-        const kinds = /* @__PURE__ */ new Set(["place", "booking", "day", "stay"]);
+        const kinds = /* @__PURE__ */ new Set(["place", "booking", "day", "stay", "file"]);
         return { objects: cardsOf(tripId, await load(ctx, tripId, kinds), kinds, true) };
       }
       return { list, resolve };
@@ -643,7 +1313,7 @@ var init_binary = __esm({
 });
 
 // node_modules/lib0/number.js
-var MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, LOWEST_INT32, isInteger, isNaN2, parseInt;
+var MAX_SAFE_INTEGER, MIN_SAFE_INTEGER, LOWEST_INT32, isInteger, isNaN2, parseInt2;
 var init_number = __esm({
   "node_modules/lib0/number.js"() {
     init_math();
@@ -652,7 +1322,7 @@ var init_number = __esm({
     LOWEST_INT32 = 1 << 31;
     isInteger = Number.isInteger || ((num) => typeof num === "number" && isFinite(num) && floor(num) === num);
     isNaN2 = Number.isNaN;
-    parseInt = Number.parseInt;
+    parseInt2 = Number.parseInt;
   }
 });
 
@@ -9784,10 +10454,7 @@ var require_service = __commonJS({
   "server/service.cjs"(exports2, module2) {
     "use strict";
     var { randomUUID } = require("node:crypto");
-    var dns = require("node:dns/promises");
     var fs = require("node:fs");
-    var https = require("node:https");
-    var { isIP } = require("node:net");
     var path = require("node:path");
     var {
       assetBatch,
@@ -9806,10 +10473,15 @@ var require_service = __commonJS({
       maxPropertyNameChars,
       maxPropertyTextChars,
       maxChecklistItems,
-      propertyColors
+      propertyColors,
+      referenceBatch,
+      tripAddBatch
     } = require_limits();
+    var { imagePattern, linkPattern, previewKey, styledLinks, wikilinkPattern } = require_links();
     var { createAssets } = require_assets();
     var { UUID, parseList } = require_common();
+    var { createFetch, TIMEOUT_MS } = require_fetch();
+    var { createPreviews } = require_previews();
     var { rank } = require_search();
     var { createTrekObjects } = require_trek_objects();
     var { createCollab, personColor } = require_collab();
@@ -9826,6 +10498,7 @@ var require_service = __commonJS({
     var fail = (status, message, params2) => {
       throw new Problem(status, message, params2);
     };
+    var fetchPublic = createFetch({ fail });
     var number = (value) => {
       const n = Number(value);
       if (!Number.isSafeInteger(n) || n < 1) fail(400, "Invalid trip or day identifier.");
@@ -9856,20 +10529,24 @@ var require_service = __commonJS({
       const tags = JSON.stringify([...new Set(input.tags.map((tag) => text(tag, 40, "tag").trim()).filter(Boolean))]);
       return { title, content, tags };
     };
-    var noteIcon = (value) => {
+    var readIcon = (value, invalid, badImage = invalid) => {
       if (value === null || value === void 0 || value === "") return null;
-      if (typeof value !== "string") fail(400, "Invalid note icon.");
+      if (typeof value !== "string") invalid();
       if (value.startsWith("data:")) {
-        if (value.length > maxIconChars || !/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+=*$/.test(value))
-          fail(400, "Note icon images must be PNG, JPEG, WebP or GIF under 100 KB.");
+        if (value.length > maxIconChars || !/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+=*$/.test(value)) badImage();
         return value;
       }
       const icon = value.trim();
-      if (!icon || Array.from(icon).length > 16 || /[<>]/.test(icon)) fail(400, "Invalid note icon.");
+      if (!icon || Array.from(icon).length > 16 || /[<>]/.test(icon)) invalid();
       return icon;
     };
+    var noteIcon = (value) => readIcon(
+      value,
+      () => fail(400, "Invalid note icon."),
+      () => fail(400, "Note icon images must be PNG, JPEG, WebP or GIF under 100 KB.")
+    );
     var folderName = (value) => text(value, 80, "folder name").trim() || fail(400, "Folder name is required.");
-    var folderIcon = (value) => value ? text(value, 8, "folder icon").trim() : null;
+    var folderIcon = (value) => readIcon(value, () => fail(400, "Invalid value: {field}.", { field: "folder icon" }));
     var propertyValues = {
       text: (value) => text(value ?? "", maxPropertyTextChars, "text property"),
       number: (value) => {
@@ -9963,7 +10640,6 @@ var require_service = __commonJS({
       const { edited_by: _editors, burst_at: _burst, archived_at: _deleted, ...note } = row;
       return { ...note, tags: parseList(row.tags), properties: parseList(row.properties ?? "[]"), visibility: row.visibility || "private" };
     };
-    var imagePattern = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+["'][^)]*["'])?\)/g;
     var tripFilePattern = /^fieldnotes:\/\/trip-file\/(\d{1,12})\/(\d{1,12})$/;
     var pageSize = 7;
     var maxListLimit = 500;
@@ -9972,10 +10648,9 @@ var require_service = __commonJS({
       created: (a, b) => a.created_at.localeCompare(b.created_at),
       updated: (a, b) => a.updated_at.localeCompare(b.updated_at)
     };
-    var hostNotAllowed = "Image host is not allowed. Paste the image itself, or ask an admin to allow this host.";
     var maxSnapshotAssetsBytes = 32 * 1024 * 1024;
     var TX_CAP = 100;
-    var maxSnapshotAssets = TX_CAP - 2;
+    var maxSnapshotAssets = 98;
     var maxCommentsPerNote = 500;
     var assetLimits = {
       "image/avif": maxImageBytes,
@@ -9985,12 +10660,17 @@ var require_service = __commonJS({
       "image/webp": maxImageBytes,
       "application/pdf": maxPdfBytes
     };
-    var allowedImageTypes = new Set(Object.keys(assetLimits).filter((type) => type.startsWith("image/")));
     function imageSources(content) {
       const sources = /* @__PURE__ */ new Set();
       for (const match of String(content).matchAll(imagePattern)) sources.add(match[2]);
       return [...sources];
     }
+    var isExternal = (source) => /^https:\/\//i.test(source);
+    var previews = createPreviews({
+      fail,
+      fetchPublic,
+      shownIn: (content) => [...styledLinks(content), ...imageSources(content).filter(isExternal).map(previewKey).filter(Boolean)]
+    });
     function tripFileSource(source) {
       const [, tripId, fileId] = (tripFilePattern.exec(source) || []).map(Number);
       return tripId > 0 && fileId > 0 ? { tripId, fileId } : null;
@@ -10004,155 +10684,15 @@ var require_service = __commonJS({
       }
       return { mimetype, size: size2, content_base64: content.content_base64, data_url: `data:${mimetype};base64,${content.content_base64}` };
     }
-    function ipv4Number(address) {
-      return address.split(".").reduce((value, part) => value << 8 | Number(part), 0) >>> 0;
-    }
-    function inIpv4Range(address, network, prefix) {
-      const mask = prefix === 0 ? 0 : 4294967295 << 32 - prefix >>> 0;
-      return (ipv4Number(address) & mask) === (ipv4Number(network) & mask);
-    }
-    function ipv6Number(address) {
-      const normalized = address.toLowerCase().replace(/\.(\d+)(?=:|$)/g, ".$1");
-      const expanded = normalized.includes(".") ? normalized.replace(/([^:]+)$/, (_match, ipv4) => {
-        const parts2 = ipv4.split(".").map(Number);
-        if (parts2.length !== 4 || parts2.some((part) => part < 0 || part > 255)) return "";
-        return `${(parts2[0] << 8 | parts2[1]).toString(16)}:${(parts2[2] << 8 | parts2[3]).toString(16)}`;
-      }) : normalized;
-      const halves = expanded.split("::");
-      const left = halves[0] ? halves[0].split(":") : [];
-      const right = halves[1] ? halves[1].split(":") : [];
-      const missing = 8 - left.length - right.length;
-      if (missing < 0 || halves.length === 1 && missing !== 0) return null;
-      const groups = [...left, ...Array(missing).fill("0"), ...right];
-      if (groups.length !== 8 || groups.some((group) => !/^[0-9a-f]{1,4}$/.test(group))) return null;
-      return groups.reduce((value, group) => value << 16n | BigInt(`0x${group}`), 0n);
-    }
-    function isPublicAddress(address) {
-      if (isIP(address) === 4) {
-        const blocked = [
-          ["0.0.0.0", 8],
-          ["10.0.0.0", 8],
-          ["100.64.0.0", 10],
-          ["127.0.0.0", 8],
-          ["169.254.0.0", 16],
-          ["172.16.0.0", 12],
-          ["192.0.0.0", 24],
-          ["192.0.2.0", 24],
-          ["192.88.99.0", 24],
-          ["192.168.0.0", 16],
-          ["198.18.0.0", 15],
-          ["198.51.100.0", 24],
-          ["203.0.113.0", 24],
-          ["224.0.0.0", 4],
-          ["240.0.0.0", 4]
-        ];
-        return !blocked.some(([network, prefix]) => inIpv4Range(address, network, prefix));
-      }
-      if (isIP(address) !== 6) return false;
-      const value = ipv6Number(address);
-      if (value === null || value >> 125n !== 1n) return false;
-      const inRange = (network, prefix) => {
-        const shift = BigInt(128 - prefix);
-        return value >> shift === ipv6Number(network) >> shift;
+    async function externalImages(ctx, sources, options) {
+      const found = await previews.pictures(ctx, sources.filter(isExternal), options);
+      return (source) => {
+        const { data, error } = found.get(source) || {};
+        if (error) throw error;
+        if (!data) return null;
+        const [, mimetype, content] = /^data:([^;]+);base64,(.+)$/.exec(data);
+        return imageData({ mimetype, size: Buffer.byteLength(content, "base64"), content_base64: content });
       };
-      return !inRange("2001:db8::", 32) && !inRange("2001::", 23) && !inRange("2002::", 16) && !inRange("3fff::", 20);
-    }
-    function externalUrl(raw) {
-      let url;
-      try {
-        url = new URL(raw);
-      } catch {
-        fail(400, "Invalid image URL.");
-      }
-      if (url.protocol !== "https:" || url.username || url.password) fail(400, "Only credential-free HTTPS images are allowed.");
-      const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-      if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || isIP(host) && !isPublicAddress(host)) {
-        fail(400, "Private image hosts are not allowed.");
-      }
-      return url;
-    }
-    async function resolvePublicImageHost(url) {
-      const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
-      if (isIP(host)) return [{ address: host, family: isIP(host) }];
-      let addresses;
-      try {
-        addresses = await dns.lookup(host, { all: true, verbatim: true });
-      } catch (error) {
-        if (/^egress:/.test(error?.message)) fail(403, hostNotAllowed);
-        fail(502, "Image host could not be resolved.");
-      }
-      if (!addresses.length || addresses.some(({ address, family }) => !isPublicAddress(address) || isIP(address) !== family)) {
-        fail(400, "Private image hosts are not allowed.");
-      }
-      return addresses;
-    }
-    function pinnedLookup(url, addresses) {
-      const expectedHost = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-      return (hostname, options, callback) => {
-        if (typeof options === "function") {
-          callback = options;
-          options = {};
-        }
-        const requestedHost = String(hostname).toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-        if (requestedHost !== expectedHost) return callback(new Error("Unexpected image host lookup."));
-        const selected = options.family ? addresses.filter((entry) => entry.family === options.family) : addresses;
-        if (!selected.length) return callback(Object.assign(new Error("No pinned address for requested family."), { code: "EAI_ADDRFAMILY" }));
-        if (options.all) return callback(null, selected);
-        return callback(null, selected[0].address, selected[0].family);
-      };
-    }
-    function requestPinnedImage(url, addresses) {
-      const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
-      const options = { agent: false, headers: { accept: "image/*" }, signal: AbortSignal.timeout(8e3) };
-      if (!isIP(host)) {
-        options.lookup = pinnedLookup(url, addresses);
-        options.servername = host;
-      }
-      return new Promise((resolve, reject) => {
-        const request = https.request(url, options, resolve);
-        request.once("error", (error) => reject(/^egress:/.test(error?.message) ? new Problem(403, hostNotAllowed) : error));
-        request.end();
-      });
-    }
-    async function readImageBody(response) {
-      const chunks = [];
-      let size2 = 0;
-      for await (const chunk of response) {
-        size2 += chunk.length;
-        if (size2 > maxImageBytes) {
-          response.destroy();
-          fail(415, "Image exceeds the size limit.");
-        }
-        chunks.push(chunk);
-      }
-      return Buffer.concat(chunks, size2);
-    }
-    async function fetchExternalImage(raw) {
-      let url = externalUrl(raw);
-      for (let redirects = 0; redirects <= 3; redirects += 1) {
-        const addresses = await resolvePublicImageHost(url);
-        const response = await requestPinnedImage(url, addresses);
-        if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
-          const location2 = response.headers.location;
-          response.destroy();
-          if (!location2 || redirects === 3) fail(502, "Image redirect limit reached.");
-          url = externalUrl(new URL(location2, url).href);
-          continue;
-        }
-        if (response.statusCode < 200 || response.statusCode >= 300) {
-          response.destroy();
-          fail(502, "Image could not be loaded.");
-        }
-        const type = String(response.headers["content-type"] || "").toLowerCase().split(";")[0];
-        const length2 = Number(response.headers["content-length"] || 0);
-        if (!allowedImageTypes.has(type) || length2 && length2 > maxImageBytes) {
-          response.destroy();
-          fail(415, "Unsupported image.");
-        }
-        const bytes = await readImageBody(response);
-        return imageData({ mimetype: type, size: bytes.length, content_base64: bytes.toString("base64") });
-      }
-      fail(502, "Image could not be loaded.");
     }
     async function initialize2(ctx) {
       await ctx.db.migrate("000_schema", `CREATE TABLE IF NOT EXISTS notes (
@@ -10245,6 +10785,11 @@ var require_service = __commonJS({
       await ctx.db.migrate("019_trip_recently_deleted", `ALTER TABLE trip_note_links ADD COLUMN removed_at TEXT;
   ALTER TABLE trip_note_links ADD COLUMN removed_by INTEGER;
   CREATE INDEX trip_note_links_removed ON trip_note_links(removed_at);`);
+      await ctx.db.migrate("020_trip_library_intents", `ALTER TABLE trip_note_intents ADD COLUMN wants TEXT;
+  ALTER TABLE trip_note_intents ADD COLUMN note_id TEXT;`);
+      await ctx.db.migrate("021_link_previews", `CREATE TABLE link_previews (
+    url TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, blocked TEXT, bytes INTEGER NOT NULL,
+    fetched_at TEXT NOT NULL, checked_at TEXT NOT NULL, icon TEXT, image TEXT)`);
     }
     var roleValue = (role) => {
       if (role === "editor") return 2;
@@ -10351,6 +10896,14 @@ var require_service = __commonJS({
         publicReadable
       };
     }
+    var holdsNote = (userId, row, rights) => row.owner_id === userId || Boolean(rights.directRole) || rights.inheritedRole > 0;
+    var canShareLive = (userId, row, rights) => row.owner_id === userId || rights.publicReadable;
+    function readablePath(userId, folder, access) {
+      if (!folder?.role) return "";
+      const top = folder.publicPath ? folder.chain.length - 1 : folder.chain.findLastIndex((item) => item.owner_id === userId || access.folderCollaborators.has(item.id));
+      return folder.chain.slice(0, top + 1).map((item) => item.name).reverse().join("/");
+    }
+    var listIcon = (icon) => icon && !icon.startsWith("data:") ? icon : null;
     async function folderAccess(ctx, userId, folderId) {
       const access = await listAccessData(ctx, userId, false);
       return folderAccessFromRows(userId, id2(folderId), access.folders, access.folderCollaborators);
@@ -10487,7 +11040,7 @@ var require_service = __commonJS({
       }
       fail(400, "Unknown trip folder action.");
     }
-    async function tripNotes(ctx, trip, actorId = null) {
+    async function tripNotes(ctx, trip, reader) {
       const links = await ctx.db.query(`SELECT note_id, source_owner_id, mode, day_id, linked_at FROM trip_note_links
     WHERE trip_id = ? AND removed_at IS NULL ORDER BY linked_at, note_id`, trip.id);
       if (!links.length) return { trip, notes: [] };
@@ -10499,8 +11052,8 @@ var require_service = __commonJS({
         ctx.db.query("SELECT * FROM notes WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(ids)),
         ctx.db.query("SELECT * FROM trip_note_snapshots WHERE trip_id = ?", trip.id)
       ]);
-      const access = actorId ? await listAccessData(ctx, actorId) : null;
-      const canSnapshot = (row) => Boolean(access && noteAccessFromRows(actorId, row, access).canRead);
+      const access = reader ? await listAccessData(ctx, reader) : null;
+      const canSnapshot = (row) => reader === null || Boolean(access && noteAccessFromRows(reader, row, access).canRead);
       const notesById = new Map(rows.map((row) => [row.id, { ...decode(row), can_snapshot: canSnapshot(row) }]));
       const snapshotsById = new Map(snapshots.map((row) => [row.note_id, decode(row)]));
       const notes = links.map((link) => {
@@ -10663,7 +11216,7 @@ var require_service = __commonJS({
       const note = await owned(ctx, userId, input.note_id);
       if (input.action !== "bulk_roles") fail(400, "Unknown action.");
       const changes = await saveRoles(ctx, userId, "note", note.id, input);
-      if (changes.some((change) => change.role === "none")) collab.forget(note.id);
+      collab.forget(note.id);
       return { saved: changes.length };
     }
     async function shownImages(ctx, userId, noteId, tripId, versionId) {
@@ -10688,7 +11241,7 @@ var require_service = __commonJS({
       }
       const uploaded = await uploads.read(ctx, source);
       if (uploaded) return { source, ...imageData(uploaded, "uploaded image") };
-      if (/^https:\/\//i.test(source)) return { source, ...await fetchExternalImage(source) };
+      if (isExternal(source)) return { source, ...(await externalImages(ctx, [source], { room: Infinity }))(source) };
       fail(400, "Unsupported image source.");
     }
     var ASSET_BATCH_CHARS = 4 * 1024 * 1024;
@@ -10697,40 +11250,77 @@ var require_service = __commonJS({
         fail(400, "Invalid value: {field}.", { field: "image source" });
       }
       const sources = [...new Set(input.sources.map((source) => text(source, 2048, "image source")))];
-      const noteId = id2(input.note_id);
       const tripId = assetTrip(input);
-      const shown = await shownImages(ctx, userId, noteId, tripId, input.version_id);
+      const noteId = tripId === null && !input.note_id ? null : id2(input.note_id);
+      const shown = noteId ? await shownImages(ctx, userId, noteId, tripId, input.version_id) : await uploads.madeBy(ctx, userId, sources);
       const kept = tripId === null ? [] : await ctx.db.query(`SELECT source, mimetype, size, content_base64 FROM snapshot_assets
     WHERE trip_id = ? AND note_id = ? AND source IN (SELECT value FROM json_each(?))`, tripId, noteId, JSON.stringify(sources));
       const snapshots = new Map(kept.map((row) => [row.source, row]));
       const uploaded = await uploads.readMany(ctx, sources.filter((source) => shown.has(source) && !snapshots.has(source)));
+      const held = [...snapshots.values(), ...uploaded.values()].reduce((total, row) => total + row.content_base64.length, 0);
+      const external = await externalImages(
+        ctx,
+        sources.filter((source) => shown.has(source) && !snapshots.has(source)),
+        { room: ASSET_BATCH_CHARS - held }
+      );
       const images = [];
+      const copies = [];
+      const rest = [];
       let chars = 0;
-      for (const [index, source] of sources.entries()) {
-        if (images.length && chars >= ASSET_BATCH_CHARS) return { images, rest: sources.slice(index) };
+      for (const source of sources) {
+        if (images.length && chars >= ASSET_BATCH_CHARS) {
+          rest.push(source);
+          continue;
+        }
         try {
           if (!shown.has(source)) fail(404, "Image not found.");
-          const image = snapshots.has(source) ? imageData(snapshots.get(source)) : uploaded.has(source) ? imageData(uploaded.get(source), "uploaded image") : uploads.isUpload(source) ? fail(404, "This file was deleted.") : /^https:\/\//i.test(source) ? await fetchExternalImage(source) : fail(400, "Unsupported image source.");
+          const image = snapshots.has(source) ? imageData(snapshots.get(source)) : uploaded.has(source) ? imageData(uploaded.get(source), "uploaded image") : uploads.isUpload(source) ? fail(404, "This file was deleted.") : isExternal(source) ? external(source) : fail(400, "Unsupported image source.");
+          if (!image) {
+            rest.push(source);
+            continue;
+          }
           images.push({ source, data_url: image.data_url });
           chars += image.data_url.length;
+          if (isExternal(source) && !snapshots.has(source)) copies.push({ source, ...image });
         } catch (error) {
           if (!(error instanceof Problem)) throw error;
           images.push({ source, error: error.message, status: error.status, template: error.template, params: error.params });
         }
       }
-      return { images, rest: [] };
+      if (tripId !== null && !input.version_id && copies.length) {
+        await ctx.db.tx(copies.flatMap((copy2) => copyOps(tripId, noteId, [copy2], roomFor(tripId, noteId, copy2))));
+      }
+      return { images, rest };
     }
-    async function captureSnapshotAssets(ctx, sources, keptBytes = 0, tripId = null) {
+    async function linkPreviews(ctx, userId, input, trip = null) {
+      if (!Array.isArray(input.urls) || !input.urls.length || input.urls.length > (input.fetch ? 1 : assetBatch)) {
+        fail(400, "Invalid value: {field}.", { field: "link" });
+      }
+      const urls = input.urls.map((url) => text(url, 2048, "link"));
+      if (input.fetch) {
+        if (trip) {
+          await requireTripEdit(ctx, trip.id);
+          if ((await tripLink(ctx, trip.id, id2(input.note_id))).mode !== "snapshot") fail(404, "Snapshot not found.");
+        } else if (input.note_id !== void 0) await editable(ctx, userId, input.note_id);
+        return { previews: await previews.fetch(ctx, urls[0]) };
+      }
+      const note = trip ? (await tripNotes(ctx, trip)).notes.find((item) => item.id === id2(input.note_id) && !item.unavailable) : await readable(ctx, userId, input.note_id);
+      if (!note) fail(404, "Linked note not found.");
+      const shown = new Set(styledLinks(note.content));
+      return { previews: await previews.read(ctx, urls.filter((url) => shown.has(url))) };
+    }
+    async function captureSnapshotAssets(ctx, sources, { keptBytes = 0, tripId = null, signal = AbortSignal.timeout(TIMEOUT_MS) } = {}) {
       if (sources.length > maxSnapshotAssets) fail(400, "A snapshot can include at most {count} images.", { count: maxSnapshotAssets });
       const assets2 = [];
       let totalBytes = keptBytes;
+      const external = await externalImages(ctx, sources, { room: Math.ceil((maxSnapshotAssetsBytes - keptBytes) * 4 / 3), signal });
       for (const source of sources) {
         const file = tripFileSource(source);
         if (file && file.tripId !== tripId) continue;
         let image;
         try {
           let content = file ? await ctx.files.getContent(file.tripId, file.fileId) : await uploads.read(ctx, source);
-          if (!content && /^https:\/\//i.test(source)) content = await fetchExternalImage(source);
+          if (!content && isExternal(source)) content = external(source);
           if (!content) continue;
           image = imageData(content, file ? "trip file" : "image");
         } catch (error) {
@@ -10762,37 +11352,86 @@ var require_service = __commonJS({
       ] },
       ...copyOps(tripId, note.id, assets2)
     ];
-    var copyOps = (tripId, noteId, assets2, guard = null) => assets2.map((copy2) => ({
+    var copyOps = (tripId, noteId, assets2, guard = null) => assets2.length ? [{
       sql: `INSERT OR REPLACE INTO snapshot_assets (trip_id, note_id, source, mimetype, size, content_base64)
-    SELECT ?, ?, ?, ?, ?, ?${guard ? ` WHERE ${guard.sql}` : ""}`,
-      args: [tripId, noteId, copy2.source, copy2.mimetype, copy2.size, copy2.content_base64, ...guard?.args || []]
-    }));
+    SELECT ?, ?, * FROM (VALUES ${assets2.map(() => "(?, ?, ?, ?)").join(", ")})${guard ? ` WHERE ${guard.sql}` : ""}`,
+      args: [
+        tripId,
+        noteId,
+        ...assets2.flatMap((copy2) => [copy2.source, copy2.mimetype, copy2.size, copy2.content_base64]),
+        ...guard?.args || []
+      ]
+    }] : [];
+    var roomFor = (tripId, noteId, { size: size2 }) => ({
+      sql: `EXISTS (SELECT 1 FROM trip_note_snapshots WHERE trip_id = ? AND note_id = ?)
+    AND (SELECT COALESCE(SUM(size), 0) FROM snapshot_assets WHERE trip_id = ? AND note_id = ?) + ? <= ?`,
+      args: [tripId, noteId, tripId, noteId, size2, maxSnapshotAssetsBytes]
+    });
     async function inBatches(ctx, ops) {
       for (let at = 0; at < ops.length; at += TX_CAP) await ctx.db.tx(ops.slice(at, at + TX_CAP));
     }
     var INTENT_TTL_MS = 10 * 60 * 1e3;
-    async function beginTripNote(ctx, trip, actorId, input) {
-      await requireTripEdit(ctx, trip.id);
+    async function stageIntent(ctx, trip, actorId, { folderId = null, wants = null, noteId = null }) {
       const ownerId = await tripActor(ctx, trip, actorId);
-      const tripFolderId = input.trip_folder_id ? (await tripFolder(ctx, trip.id, input.trip_folder_id)).id : null;
-      await ctx.db.exec(`INSERT OR REPLACE INTO trip_note_intents (owner_id, trip_id, trip_folder_id, created_at)
-    VALUES (?, ?, ?, ?)`, ownerId, trip.id, tripFolderId, (/* @__PURE__ */ new Date()).toISOString());
+      await ctx.db.exec(`INSERT OR REPLACE INTO trip_note_intents (owner_id, trip_id, trip_folder_id, created_at, wants, note_id)
+    VALUES (?, ?, ?, ?, ?, ?)`, ownerId, trip.id, folderId, (/* @__PURE__ */ new Date()).toISOString(), wants, noteId);
       return { staged: true };
     }
+    async function beginTripNote(ctx, trip, actorId, input) {
+      await requireTripEdit(ctx, trip.id);
+      const folderId = input.trip_folder_id ? (await tripFolder(ctx, trip.id, input.trip_folder_id)).id : null;
+      return stageIntent(ctx, trip, actorId, { folderId, wants: input.action === "begin_library" ? "library" : null });
+    }
+    var CONFIRMED = { snapshot_convert: noteToFreeze, deleted_recover: noteToShareLive };
     async function takeTripNoteIntent(ctx, userId) {
-      const [intent] = await ctx.db.query("SELECT trip_id, trip_folder_id, created_at FROM trip_note_intents WHERE owner_id = ?", userId);
+      const [intent] = await ctx.db.query("SELECT * FROM trip_note_intents WHERE owner_id = ? AND wants IS NOT 'open'", userId);
       if (!intent) return null;
       await ctx.db.exec("DELETE FROM trip_note_intents WHERE owner_id = ?", userId);
       if (Date.now() - Date.parse(intent.created_at) > INTENT_TTL_MS) return null;
       try {
         const trip = await checkTrip(ctx, intent.trip_id);
         await requireTripEdit(ctx, trip.id);
-        return { tripId: trip.id, tripFolderId: intent.trip_folder_id || null, title: trip.title };
+        const taken = {
+          tripId: trip.id,
+          tripFolderId: intent.trip_folder_id || null,
+          title: trip.title,
+          ...intent.wants ? { wants: intent.wants } : {}
+        };
+        if (!CONFIRMED[intent.wants]) return taken;
+        try {
+          const note = await CONFIRMED[intent.wants](ctx, userId, intent.note_id);
+          return { ...taken, note: { id: note.id, title: note.title } };
+        } catch (error) {
+          if (!(error instanceof Problem)) throw error;
+          return { ...taken, refused: envelope(error) };
+        }
       } catch (error) {
         if (error instanceof Problem && [403, 404].includes(error.status)) return null;
         throw error;
       }
     }
+    async function takeNoteToOpen(ctx, trip, actorId) {
+      const ownerId = await tripActor(ctx, trip, actorId);
+      const [intent] = await ctx.db.query(
+        "SELECT * FROM trip_note_intents WHERE owner_id = ? AND trip_id = ? AND wants = 'open'",
+        ownerId,
+        trip.id
+      );
+      if (!intent) return { note_id: null };
+      await ctx.db.exec("DELETE FROM trip_note_intents WHERE owner_id = ?", ownerId);
+      return { note_id: Date.now() - Date.parse(intent.created_at) > INTENT_TTL_MS ? null : intent.note_id };
+    }
+    async function draftNote(ctx, userId, input) {
+      if (!input.new_id) return { noteId: randomUUID() };
+      const noteId = id2(input.new_id);
+      const [made] = await ctx.db.query("SELECT * FROM notes WHERE id = ?", noteId);
+      if (made?.owner_id === userId) return { noteId, made: decode(made) };
+      if (made || (await ctx.db.query("SELECT 1 FROM trip_note_links WHERE note_id = ?", noteId)).length) {
+        fail(400, "Invalid value: {field}.", { field: "note" });
+      }
+      return { noteId };
+    }
+    var madeMeanwhile = async (ctx, userId, input) => Boolean((await draftNote(ctx, userId, input)).made);
     async function createTripNote(ctx, userId, input) {
       const trip = await checkTrip(ctx, input.trip_id);
       await requireTripEdit(ctx, trip.id);
@@ -10802,8 +11441,18 @@ var require_service = __commonJS({
       const libraryFolderId = input.library_folder_id ? id2(input.library_folder_id) : null;
       if (libraryFolderId) await folderForWrite(ctx, userId, libraryFolderId);
       const tripFolderId = input.trip_folder_id ? (await tripFolder(ctx, trip.id, input.trip_folder_id)).id : null;
-      const noteId = randomUUID();
+      const { noteId, made } = await draftNote(ctx, userId, input);
       const now = (/* @__PURE__ */ new Date()).toISOString();
+      if (made) {
+        return replaceNote(
+          ctx,
+          userId,
+          made,
+          made.version,
+          { title, content, tags, properties, icon, folderId: libraryFolderId },
+          { force: true }
+        );
+      }
       const ops = [
         {
           sql: `INSERT INTO notes (id, owner_id, title, content, tags, properties, icon, visibility, folder_id, created_at, updated_at,
@@ -10819,35 +11468,117 @@ var require_service = __commonJS({
           args: [trip.id, noteId, tripFolderId]
         });
       }
-      await ctx.db.tx([...ops, ...uploads.referenceOps("", content)]);
-      return owned(ctx, userId, noteId);
-    }
-    async function createTripLink(ctx, userId, input) {
-      const note = await readable(ctx, userId, input.note_id);
-      const trip = await checkTrip(ctx, input.trip_id);
-      const dayId = await checkDay(ctx, trip.id, input.day_id);
-      if (!["live", "snapshot"].includes(input.mode)) fail(400, "Choose live reference or snapshot.");
-      if (input.mode === "live" && note.owner_id !== userId && !(await noteAccess(ctx, userId, note)).publicReadable)
-        fail(403, "Only the owner can share a private note live. Import a snapshot instead.");
-      await requireTripEdit(ctx, trip.id);
-      const [existing] = await ctx.db.query("SELECT removed_at FROM trip_note_links WHERE trip_id = ? AND note_id = ?", trip.id, note.id);
-      if (existing?.removed_at) fail(409, "This note is in the trip\u2019s Recently deleted. Recover it there, or delete it permanently first.");
-      if (existing) fail(409, "Already linked. Remove the existing link before replacing it.");
-      const linkedAt = (/* @__PURE__ */ new Date()).toISOString();
-      const ops = [{ sql: `INSERT INTO trip_note_links (trip_id, note_id, source_owner_id, linked_by, mode, day_id, linked_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)`, args: [trip.id, note.id, note.owner_id, userId, input.mode, dayId, linkedAt] }];
-      if (input.mode === "snapshot") {
-        ops.push(...freezeOps(trip.id, note, await captureSnapshotAssets(ctx, imageSources(note.content)), linkedAt));
-      }
       try {
-        await ctx.db.tx(ops);
+        await ctx.db.tx([...ops, ...uploads.referenceOps("", content)]);
       } catch (error) {
-        if (/UNIQUE constraint failed: trip_note_links\.trip_id, trip_note_links\.note_id/.test(error.message)) {
-          fail(409, "Already linked. Remove the existing link before replacing it.");
-        }
+        if (await madeMeanwhile(ctx, userId, input)) return createTripNote(ctx, userId, input);
         throw error;
       }
+      return owned(ctx, userId, noteId);
+    }
+    async function addToTrip(ctx, userId, trip, wanted, { dayId = null, folderId = null } = {}) {
+      const ids = JSON.stringify(wanted.map((item) => item.note_id));
+      const [rows, links, access] = await Promise.all([
+        ctx.db.query("SELECT * FROM notes WHERE archived = 0 AND id IN (SELECT value FROM json_each(?))", ids),
+        ctx.db.query(
+          "SELECT note_id, removed_at FROM trip_note_links WHERE trip_id = ? AND note_id IN (SELECT value FROM json_each(?))",
+          trip.id,
+          ids
+        ),
+        listAccessData(ctx, userId)
+      ]);
+      const signal = AbortSignal.timeout(TIMEOUT_MS);
+      const add = async ({ note_id: noteId, mode }) => {
+        const row = rows.find((item) => item.id === noteId);
+        const rights = row && noteAccessFromRows(userId, row, access);
+        if (!rights?.canRead) fail(404, "Note not found.");
+        if (mode === "live" && !canShareLive(userId, row, rights))
+          fail(403, "Only the owner can share a private note live. Import a snapshot instead.");
+        const existing = links.find((item) => item.note_id === noteId);
+        if (existing?.removed_at)
+          fail(409, "This note is in the trip\u2019s Recently deleted. Recover it there, or delete it permanently first.");
+        if (existing) fail(409, "Already linked. Remove the existing link before replacing it.");
+        const note = decode(row);
+        const linkedAt = (/* @__PURE__ */ new Date()).toISOString();
+        await ctx.db.tx([
+          { sql: `INSERT INTO trip_note_links (trip_id, note_id, source_owner_id, linked_by, mode, day_id, linked_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`, args: [trip.id, note.id, note.owner_id, userId, mode, dayId, linkedAt] },
+          ...folderId ? [{
+            sql: "INSERT OR REPLACE INTO trip_note_folders (trip_id, note_id, folder_id) VALUES (?, ?, ?)",
+            args: [trip.id, note.id, folderId]
+          }] : [],
+          ...mode === "snapshot" ? freezeOps(trip.id, note, await captureSnapshotAssets(ctx, imageSources(note.content), { signal }), linkedAt) : []
+        ]).catch((error) => {
+          if (/UNIQUE constraint failed: trip_note_links\.trip_id, trip_note_links\.note_id/.test(error.message)) {
+            fail(409, "Already linked. Remove the existing link before replacing it.");
+          }
+          throw error;
+        });
+      };
+      const errors = [];
+      for (const item of wanted) errors.push(await add(item).then(() => null, (error) => error));
+      return errors;
+    }
+    var linkMode = (mode) => ["live", "snapshot"].includes(mode) ? mode : fail(400, "Choose live reference or snapshot.");
+    async function createTripLink(ctx, userId, input) {
+      const wanted = { note_id: id2(input.note_id), mode: linkMode(input.mode) };
+      const trip = await checkTrip(ctx, input.trip_id);
+      const dayId = await checkDay(ctx, trip.id, input.day_id);
+      await requireTripEdit(ctx, trip.id);
+      const [error] = await addToTrip(ctx, userId, trip, [wanted], { dayId });
+      if (error) throw error;
       return { linked: true };
+    }
+    var TRIP_LIBRARY_LIMIT = 50;
+    async function tripLibrary(ctx, userId, { trip_id: tripId, q }) {
+      const trip = await checkTrip(ctx, tripId);
+      await requireTripEdit(ctx, trip.id);
+      const search = text(q || "", 120, "search").trim();
+      const [rows, links, access] = await Promise.all([
+        ctx.db.query(`SELECT id, owner_id, title, tags, properties, icon, visibility, folder_id${search ? ", content" : ""}
+      FROM notes WHERE archived = 0 ORDER BY updated_at DESC, id`),
+        ctx.db.query("SELECT note_id, removed_at FROM trip_note_links WHERE trip_id = ?", trip.id),
+        listAccessData(ctx, userId)
+      ]);
+      const held = new Map(links.map((link) => [link.note_id, link.removed_at ? "deleted" : "linked"]));
+      const found = rows.flatMap((row) => {
+        let rights;
+        try {
+          rights = noteAccessFromRows(userId, row, access);
+        } catch {
+          return [];
+        }
+        if (!holdsNote(userId, row, rights) && !(search && rights.publicReadable)) return [];
+        const note = decode(row);
+        const match = rank(search, { ...note, content: row.content ?? "" }, `${note.tags.join("\n")}
+${propertyText(note.properties)}`);
+        return match ? [{ row, rights, score: match.score }] : [];
+      }).sort((a, b) => b.score - a.score);
+      return { has_more: found.length > TRIP_LIBRARY_LIMIT, notes: found.slice(0, TRIP_LIBRARY_LIMIT).map(({ row, rights }) => ({
+        id: row.id,
+        title: row.title,
+        icon: listIcon(row.icon),
+        path: readablePath(userId, rights.folder, access),
+        private: !rights.publicReadable,
+        snapshot_only: !canShareLive(userId, row, rights),
+        in_trip: held.get(row.id) ?? null
+      })) };
+    }
+    async function tripAdd(ctx, userId, input) {
+      if (!Array.isArray(input.notes) || !input.notes.length || input.notes.length > tripAddBatch)
+        fail(400, "Invalid value: {field}.", { field: "note" });
+      const wanted = [...new Map(input.notes.map((item) => [id2(item?.note_id), linkMode(item.mode)]))].map(([noteId, mode]) => ({ note_id: noteId, mode }));
+      const trip = await checkTrip(ctx, input.trip_id);
+      await requireTripEdit(ctx, trip.id);
+      const folderId = input.trip_folder_id ? (await tripFolder(ctx, trip.id, input.trip_folder_id)).id : null;
+      const errors = await addToTrip(ctx, userId, trip, wanted, { folderId });
+      return {
+        added: wanted.filter((_item, at) => !errors[at]).map((item) => item.note_id),
+        failed: wanted.flatMap((item, at) => errors[at] ? [{
+          note_id: item.note_id,
+          ...envelope(problemOf(errors[at]) || new Problem(500, "Request failed. Try again or check the plugin logs."))
+        }] : [])
+      };
     }
     async function tripActor(ctx, trip, actorId) {
       const userId = Number(actorId);
@@ -10855,6 +11586,10 @@ var require_service = __commonJS({
       const members = await ctx.trips.members(trip.id);
       if (Number(trip.user_id) !== userId && !members.some((member) => Number(member.id) === userId)) fail(403, "Trip member not found.");
       return userId;
+    }
+    async function signedInUser(ctx) {
+      const own = (await ctx.trips.listMine()).find((trip) => Number(trip.is_owner) === 1);
+      return own ? Number(own.user_id) : null;
     }
     async function tripLink(ctx, tripId, noteId) {
       const [link] = await ctx.db.query(
@@ -10864,8 +11599,8 @@ var require_service = __commonJS({
       );
       return link || fail(404, "Linked note not found.");
     }
-    async function tripNote(ctx, trip, noteId, actorId) {
-      const note = (await tripNotes(ctx, trip, actorId)).notes.find((item) => item.id === noteId);
+    async function tripNote(ctx, trip, noteId) {
+      const note = (await tripNotes(ctx, trip)).notes.find((item) => item.id === noteId);
       return note || fail(404, "Linked note not found.");
     }
     async function saveSnapshot(ctx, trip, input, actorId, { force = false } = {}) {
@@ -10886,8 +11621,7 @@ var require_service = __commonJS({
       const added = await captureSnapshotAssets(
         ctx,
         sources.filter((source) => !keptSources.has(source)),
-        kept.reduce((total, row) => total + row.size, 0),
-        trip.id
+        { keptBytes: kept.reduce((total, row) => total + row.size, 0), tripId: trip.id }
       );
       const guard = {
         sql: "EXISTS (SELECT 1 FROM trip_note_snapshots WHERE trip_id = ? AND note_id = ? AND version = ?)",
@@ -10895,8 +11629,8 @@ var require_service = __commonJS({
       };
       const now = (/* @__PURE__ */ new Date()).toISOString();
       const key = snapshotKey(trip.id, noteId);
-      const copies = copyOps(trip.id, noteId, added, guard);
-      const writes = [
+      await ctx.db.tx([
+        ...copyOps(trip.id, noteId, added, guard),
         ...snapshotHistory.beforeWrite(key, actorId, { force, version: current.version }),
         {
           sql: `UPDATE trip_note_snapshots SET title = ?, content = ?, properties = COALESCE(?, properties),
@@ -10904,10 +11638,8 @@ var require_service = __commonJS({
       WHERE trip_id = ? AND note_id = ? AND version = ?`,
           args: [title, content, properties, icon !== void 0 ? 1 : 0, icon ?? null, now, ...guard.args]
         }
-      ];
-      if (copies.length + writes.length > TX_CAP) await inBatches(ctx, copies.splice(0));
-      await ctx.db.tx([...copies, ...writes]);
-      const saved = await tripNote(ctx, trip, noteId, actorId);
+      ]);
+      const saved = await tripNote(ctx, trip, noteId);
       if (saved.updated_at !== now) fail(409, "This note changed. Reload before saving.");
       await snapshotCollab.external(ctx, { ...saved, id: key });
       return saved;
@@ -10924,16 +11656,28 @@ var require_service = __commonJS({
         icon: version.icon
       }, actorId, { force: true });
     }
-    async function convertToSnapshot(ctx, trip, input, actorId) {
-      await requireTripEdit(ctx, trip.id);
-      const noteId = id2(input.note_id);
-      const link = await tripLink(ctx, trip.id, noteId);
-      if (link.mode !== "live") fail(409, "This note is already a snapshot.");
-      const note = await readable(ctx, actorId, noteId).catch((error) => {
+    async function noteToFreeze(ctx, reader, noteId) {
+      return readable(ctx, reader, noteId).catch((error) => {
         if (error instanceof Problem && error.status === 404)
           fail(403, "Only people who can read this note in Fieldnotes can turn it into a snapshot.");
         throw error;
       });
+    }
+    async function checkOrStage(ctx, trip, { reader, sender, wants, noteId, stage, check }) {
+      try {
+        return { note: await check(ctx, reader, noteId) };
+      } catch (error) {
+        if (reader !== null || !(error instanceof Problem) || error.status !== 403) throw error;
+        return stage === false ? { staged: false } : stageIntent(ctx, trip, sender, { wants, noteId });
+      }
+    }
+    async function convertToSnapshot(ctx, trip, input, { reader, sender }) {
+      await requireTripEdit(ctx, trip.id);
+      const noteId = id2(input.note_id);
+      const link = await tripLink(ctx, trip.id, noteId);
+      if (link.mode !== "live") fail(409, "This note is already a snapshot.");
+      const { note, ...staged } = await checkOrStage(ctx, trip, { reader, sender, wants: input.action, noteId, check: noteToFreeze });
+      if (!note) return staged;
       const assets2 = await captureSnapshotAssets(ctx, imageSources(note.content));
       await ctx.db.tx([
         ...freezeOps(trip.id, note, assets2, (/* @__PURE__ */ new Date()).toISOString()),
@@ -10945,7 +11689,7 @@ var require_service = __commonJS({
         if (/UNIQUE constraint failed: trip_note_snapshots/.test(error.message)) fail(409, "This note is already a snapshot.");
         throw error;
       });
-      return tripNote(ctx, trip, noteId, actorId);
+      return tripNote(ctx, trip, noteId);
     }
     var commentBody = (value) => {
       const body = text(value, maxCommentChars, "comment").trim();
@@ -11051,6 +11795,7 @@ var require_service = __commonJS({
           return trip2 ? [{ id: link.trip_id, title: trip2.title, mode: link.mode, day_id: link.day_id }] : [];
         });
       }
+      const whoAsks = async () => ({ sender, reader: authenticatedUserId ?? await signedInUser(ctx) });
       const tripId = number(input.trip_id);
       if (["collab", "snapshot_history", "snapshot_version", "snapshot_restore"].includes(input.action)) {
         const actorId = Number(sender);
@@ -11068,7 +11813,7 @@ var require_service = __commonJS({
         return tripFolderAction(input, ctx, trip);
       }
       if (input.action === "list") {
-        const listed = await tripNotes(ctx, trip, sender ? await tripActor(ctx, trip, sender) : null);
+        const listed = await tripNotes(ctx, trip, sender ? (await whoAsks()).reader : void 0);
         const search = text(input.q || "", 120, "search");
         if (!search) return listed;
         const found = listed.notes.flatMap((note) => {
@@ -11077,9 +11822,15 @@ var require_service = __commonJS({
         });
         return { ...listed, notes: found.sort((a, b) => b.score - a.score).map(({ score: _score, ...note }) => note) };
       }
-      if (input.action === "begin_note") return beginTripNote(ctx, trip, sender, input);
+      if (["begin_note", "begin_library"].includes(input.action)) return beginTripNote(ctx, trip, sender, input);
+      if (input.action === "open_note") return stageIntent(ctx, trip, sender, { wants: "open", noteId: id2(input.note_id) });
+      if (input.action === "take_note") return takeNoteToOpen(ctx, trip, sender);
       if (input.action === "days") return ctx.trips.getDays(tripId);
-      if (input.action === "reference") return resolveReference(ctx, null, input.ref, trip, input.embed === true);
+      if (input.action === "previews") return linkPreviews(ctx, null, input, trip);
+      if (input.action === "reference") {
+        if (input.refs !== void 0) return resolveReferences(ctx, null, input, trip);
+        return (await resolveReferences(ctx, null, { refs: [input.ref], embeds: input.embed === true ? [input.ref] : [] }, trip)).references[0];
+      }
       if (input.action === "link_targets") {
         return linkTargets(ctx, null, { q: input.q, exclude: input.exclude, trip, headings: input.headings === true });
       }
@@ -11128,21 +11879,12 @@ var require_service = __commonJS({
       }
       if (["deleted", "deleted_recover", "deleted_delete"].includes(input.action)) {
         await requireTripEdit(ctx, tripId);
-        return tripDeletedAction(ctx, trip, await tripActor(ctx, trip, sender), input);
+        return tripDeletedAction(ctx, trip, whoAsks, input);
       }
-      if ([
-        "comments",
-        "comment_add",
-        "comment_edit",
-        "comment_delete",
-        "comment_resolve",
-        "snapshot_save",
-        "snapshot_convert",
-        "upload"
-      ].includes(input.action)) {
+      if (input.action === "snapshot_convert") return convertToSnapshot(ctx, trip, input, await whoAsks());
+      if (["comments", "comment_add", "comment_edit", "comment_delete", "comment_resolve", "snapshot_save", "upload"].includes(input.action)) {
         const actorId = await tripActor(ctx, trip, sender);
         if (input.action === "snapshot_save") return saveSnapshot(ctx, trip, input, actorId);
-        if (input.action === "snapshot_convert") return convertToSnapshot(ctx, trip, input, actorId);
         if (input.action === "upload") {
           await requireTripEdit(ctx, tripId);
           return uploads.upload(ctx, actorId, input);
@@ -11151,8 +11893,7 @@ var require_service = __commonJS({
       }
       fail(400, "Unknown action.");
     }
-    async function folderPath(ctx, folderId) {
-      const folders = await folderTree(ctx);
+    function folderPath(folders, folderId) {
       const names = [];
       const seen = /* @__PURE__ */ new Set();
       let currentId = folderId;
@@ -11166,7 +11907,6 @@ var require_service = __commonJS({
       }
       return names.join("/");
     }
-    var wikilinkPattern = /\[\[([^\]|\n]+)(?:\|([^\]\n]*))?\]\]/g;
     var linkNote = (target) => target.split("#")[0].trim();
     var linkHeading = (target) => target.includes("#") ? target.slice(target.indexOf("#") + 1).trim() : "";
     var noteIdPattern = new RegExp(`^(?:fieldnotes://note/)?(${UUID})$`, "i");
@@ -11181,39 +11921,46 @@ var require_service = __commonJS({
       for (const line of String(content).split("\n")) {
         if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
         const match = !fenced && /^#{1,6}\s+(.+)$/.exec(line);
-        if (match) found.push(match[1].replace(/\s+#+\s*$/, "").trim());
+        if (match) found.push(match[1].replace(/(?<!\s)\s+#+\s*$/, "").trim());
       }
       return found.slice(0, 50);
     }
-    async function resolveReference(ctx, userId, reference, trip = null, embed = false) {
-      const raw = text(reference, 300, "reference").trim();
-      const found = (note) => ({ reference: raw, id: note.id, title: note.title, ...embed ? { content: note.content } : {} });
+    async function resolveReferences(ctx, userId, { refs, embeds = [] }, trip = null) {
+      if (!Array.isArray(refs) || !refs.length || refs.length > referenceBatch || refs.some((ref) => typeof ref !== "string") || !Array.isArray(embeds)) fail(400, "Invalid value: {field}.", { field: "reference" });
+      const wanted = refs.map((ref) => ref.trim());
+      const shown = new Set(embeds.map((ref) => String(ref).trim()));
+      let find2;
       if (trip) {
-        const target = tripTarget((await tripNotes(ctx, trip)).notes, raw);
-        return target ? found(target) : { reference: raw, unavailable: true };
+        const { notes } = await tripNotes(ctx, trip);
+        find2 = (raw) => tripTarget(notes, raw);
+      } else {
+        const content = shown.size ? ", content" : "";
+        const [rows, access] = await Promise.all([ctx.db.query(
+          `SELECT id, owner_id, title, visibility, folder_id${content}
+      FROM notes WHERE archived = 0 AND (id IN (SELECT value FROM json_each(?)) OR title IN (SELECT value FROM json_each(?)))
+      ORDER BY updated_at DESC, id`,
+          JSON.stringify(wanted.map(noteIdOf).filter(Boolean)),
+          JSON.stringify(wanted.map((raw) => raw.split("/").at(-1)))
+        ), listAccessData(ctx, userId)]);
+        const readableRows = rows.filter((row) => {
+          try {
+            return noteAccessFromRows(userId, row, access).canRead;
+          } catch {
+            return false;
+          }
+        });
+        find2 = (raw) => noteIdOf(raw) ? readableRows.find((row) => row.id === noteIdOf(raw)) : readableRows.find((row) => row.title === raw.split("/").at(-1) && (!raw.includes("/") || [folderPath(access.folders, row.folder_id), row.title].filter(Boolean).join("/") === raw));
       }
-      const noteId = noteIdOf(raw);
-      if (noteId) {
-        try {
-          return found(await readable(ctx, userId, noteId));
-        } catch {
-          return { reference: raw, unavailable: true };
-        }
+      const references = [];
+      let chars = 0;
+      for (const raw of wanted) {
+        if (chars >= ASSET_BATCH_CHARS) break;
+        const note = find2(raw);
+        const content = note && shown.has(raw) ? note.content : void 0;
+        references.push(note ? { reference: raw, id: note.id, title: note.title, content } : { reference: raw, unavailable: true });
+        chars += content?.length ?? 0;
       }
-      const title = raw.split("/").at(-1);
-      const [rows, access] = await Promise.all([
-        ctx.db.query("SELECT * FROM notes WHERE archived = 0 AND title = ? ORDER BY updated_at DESC, id", title),
-        listAccessData(ctx, userId)
-      ]);
-      for (const row of rows) {
-        if (!noteAccessFromRows(userId, row, access).canRead) continue;
-        if (raw.includes("/")) {
-          const path2 = row.folder_id ? await folderPath(ctx, row.folder_id) : "";
-          if (`${path2 ? `${path2}/` : ""}${row.title}` !== raw) continue;
-        }
-        return found(decode(row));
-      }
-      return { reference: raw, unavailable: true };
+      return { references, rest: wanted.slice(references.length) };
     }
     async function linkTargets(ctx, userId, { q = "", exclude = null, trip = null, headings = false }) {
       const needle = text(q, 120, "search").trim().toLocaleLowerCase();
@@ -11223,9 +11970,9 @@ var require_service = __commonJS({
       else {
         const [rows, access] = await Promise.all([ctx.db.query(`SELECT id, owner_id, title, icon, visibility, folder_id
       ${headings ? ", content" : ""} FROM notes WHERE archived = 0 ORDER BY updated_at DESC, id`), listAccessData(ctx, userId)]);
-        candidates = rows.filter((row) => {
+        candidates = rows.flatMap((row) => {
           const rights = noteAccessFromRows(userId, row, access);
-          return row.owner_id === userId || Boolean(rights.directRole) || rights.inheritedRole > 0;
+          return holdsNote(userId, row, rights) ? [{ ...row, path: readablePath(userId, rights.folder, access) }] : [];
         });
       }
       const closeness = (title) => {
@@ -11244,14 +11991,14 @@ var require_service = __commonJS({
           restricted = (item) => gapOpen(linkGap(audience, item, holding.get(item.id)));
         }
       }
-      return { notes: await Promise.all(found.map(async ({ item }) => ({
+      return { notes: found.map(({ item }) => ({
         id: item.id,
         title: item.title,
-        icon: item.icon && !item.icon.startsWith("data:") ? item.icon : null,
+        icon: listIcon(item.icon),
         restricted: restricted(item),
-        path: !trip && item.folder_id ? await folderPath(ctx, item.folder_id) : "",
+        path: item.path ?? "",
         ...headings ? { headings: headingsOf(item.content) } : {}
-      }))) };
+      })) };
     }
     var lockedLink = "\uE000";
     var snippetLine = (content, links) => String(content).split("\n").find((value) => linksIn(value).some(links)) || "";
@@ -11263,12 +12010,19 @@ var require_service = __commonJS({
         if (!noteIdPattern.test(note)) return label?.trim() || `${note.split("/").at(-1)}${heading ? ` \u203A ${heading}` : ""}`;
         const title = titleOf(note);
         return title === void 0 ? lockedLink : `${title}${heading ? ` \u203A ${heading}` : ""}`;
-      }).replace(/!\[[^\]]*\]\([^)]*\)/g, "").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/^\s*(?:#{1,6}\s+|>\s?|[-*+]\s+\[[ xX]\]\s+|[-*+]\s+|\d+\.\s+)/, "").replace(/[*_~`]/g, "").trim();
+      }).replace(linkPattern, (match, label) => match.startsWith("!") ? "" : label).replace(/^\s*(?:#{1,6}\s+|>\s?|[-*+]\s+\[[ xX]\]\s+|[-*+]\s+|\d+\.\s+)/, "").replace(/[*_~`]/g, "").trim();
       return plain.length > 160 ? `${plain.slice(0, 159)}\u2026` : plain;
     }
     var unspaced = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u;
     var wordChar = /[\p{L}\p{N}]/u;
-    var unlinkable = /^(```|~~~)[\s\S]*?^\1.*$|`[^`\n]*`|!?\[\[[^\]\n]*\]\]|!?\[[^\]\n]*\]\([^)\n]*\)|<[^>\n]+>|https?:\/\/\S+/gm;
+    var unlinkable = new RegExp([
+      /^(```|~~~)[\s\S]*?^\1.*$/,
+      /`[^`\n]*`/,
+      /!?\[\[(?:(?!\[\[)[^\]\n])*\]\]/,
+      /!?\[[^[\]\n]*\]\((?:(?!\]\()[^)\n])*\)/,
+      /<[^<>\n]+>/,
+      /https?:\/\/\S+/
+    ].map((part) => part.source).join("|"), "gm");
     function mentionsIn(content, title) {
       const needle = title.trim().toLowerCase();
       const written = String(content);
@@ -11301,7 +12055,7 @@ var require_service = __commonJS({
         resolves = async (raw) => {
           if (noteIdOf(raw) === targetId) return true;
           if (noteIdPattern.test(raw) || raw.split("/").at(-1) !== target.title) return false;
-          if (!resolved.has(raw)) resolved.set(raw, (await resolveReference(ctx, userId, raw)).id === targetId);
+          if (!resolved.has(raw)) resolved.set(raw, (await resolveReferences(ctx, userId, { refs: [raw] })).references[0].id === targetId);
           return resolved.get(raw);
         };
       }
@@ -11485,7 +12239,7 @@ ${propertyText(note.properties)}`);
         } catch {
           continue;
         }
-        const listed = publicOnly ? rights.publicReadable : !rights.publicReadable && (row.owner_id === userId || Boolean(rights.directRole) || rights.inheritedRole > 0);
+        const listed = publicOnly ? rights.publicReadable : !rights.publicReadable && holdsNote(userId, row, rights);
         if (listed) visible.push(search ? { ...note, score: found.score, snippet: found.snippet } : note);
       }
       const collator = new Intl.Collator(locale, { numeric: true, sensitivity: "base" });
@@ -11610,7 +12364,12 @@ ${propertyText(note.properties)}`);
         };
       });
     }
-    async function tripDeletedAction(ctx, trip, actorId, input) {
+    async function noteToShareLive(ctx, reader, noteId) {
+      const [note] = await ctx.db.query("SELECT * FROM notes WHERE id = ?", noteId);
+      const mayShare = note && (note.owner_id === reader || !note.archived && (await noteAccess(ctx, reader, note)).publicReadable);
+      return mayShare ? note : fail(403, "Only the author can share this note live again.");
+    }
+    async function tripDeletedAction(ctx, trip, whoAsks, input) {
       if (input.action === "deleted" && !input.note_id) {
         await purgeDeleted(ctx);
         return (await tripDeleted(ctx, trip)).map(({ note, ...item2 }) => ({ ...item2, title: note?.title ?? null, icon: note?.icon ?? null }));
@@ -11636,9 +12395,14 @@ ${propertyText(note.properties)}`);
       }
       if (input.action !== "deleted_recover") fail(400, "Unknown action.");
       if (item.mode === "live") {
-        const [note] = await ctx.db.query("SELECT * FROM notes WHERE id = ?", noteId);
-        const mayShare = note && (note.owner_id === actorId || !note.archived && (await noteAccess(ctx, actorId, note)).publicReadable);
-        if (!mayShare) fail(403, "Only the author can share this note live again.");
+        const { note, ...staged } = await checkOrStage(ctx, trip, {
+          ...await whoAsks(),
+          wants: input.action,
+          noteId,
+          stage: input.stage,
+          check: noteToShareLive
+        });
+        if (!note) return staged;
       }
       const [folder] = await ctx.db.query(
         `SELECT f.id FROM trip_note_folders a
@@ -11653,7 +12417,7 @@ ${propertyText(note.properties)}`);
           args: [trip.id, noteId]
         }
       ]);
-      return tripNote(ctx, trip, noteId, actorId);
+      return tripNote(ctx, trip, noteId);
     }
     var collab = createCollab({
       fail,
@@ -11693,8 +12457,12 @@ ${propertyText(note.properties)}`);
       const { tripId, noteId } = snapshotParts(key);
       const stored = await ctx.db.query("SELECT source, size FROM snapshot_assets WHERE trip_id = ? AND note_id = ?", tripId, noteId);
       const known = new Set(stored.map((row) => row.source));
-      const kept = stored.filter((row) => sources.includes(row.source)).reduce((total, row) => total + row.size, 0);
-      const added = await captureSnapshotAssets(ctx, sources.filter((source) => !known.has(source)), kept, tripId);
+      const keptBytes = stored.filter((row) => sources.includes(row.source)).reduce((total, row) => total + row.size, 0);
+      const added = await captureSnapshotAssets(
+        ctx,
+        sources.filter((source) => !known.has(source) && !isExternal(source)),
+        { keptBytes, tripId }
+      );
       await inBatches(ctx, copyOps(tripId, noteId, added));
       return [];
     }
@@ -11791,9 +12559,7 @@ ${propertyText(note.properties)}`);
       if (action === "trips") return ctx.trips.listMine();
       if (action === "folders") return listFolders(ctx, userId);
       if (action === "folder") return folderAction({ ...body, ...query }, ctx, userId);
-      if (action === "reference") {
-        return resolveReference(ctx, userId, query.ref, query.trip_id ? await checkTrip(ctx, query.trip_id) : null, query.embed === "1");
-      }
+      if (action === "references") return resolveReferences(ctx, userId, body);
       if (action === "link_targets") return linkTargets(ctx, userId, { q: query.q, exclude: query.exclude, headings: query.headings === "1" });
       if (action === "backlinks") return backlinks(ctx, userId, query.note_id);
       if (action === "link_access") {
@@ -11808,11 +12574,12 @@ ${propertyText(note.properties)}`);
       if (action === "restore") return restoreVersion(ctx, userId, body);
       if (action === "asset") return asset(ctx, userId, query);
       if (action === "assets") return assets(ctx, userId, body);
+      if (action === "previews") return linkPreviews(ctx, userId, body);
       if (action === "upload") return uploads.upload(ctx, userId, body);
       if (action === "collaborators") return collaborators(ctx, userId, query.note_id);
       if (action === "collaborator") return collaboratorAction(body, ctx, userId);
       if (action === "trip") {
-        if (body.action === "begin_note") fail(400, "Trip note intents must come from the companion plugin.");
+        if (["begin_note", "begin_library"].includes(body.action)) fail(400, "Trip note intents must come from the companion plugin.");
         return tripAction2({ ...body, ...query }, ctx, userId);
       }
       if (action === "collab") return collab.action(body, ctx, userId);
@@ -11861,30 +12628,43 @@ ${propertyText(note.properties)}`);
           const leaves = !opens && folderId2 !== current.folder_id && !inPublicLibrary(userId, folderId2, await folderTree(ctx));
           const visibility2 = leaves ? "private" : body.visibility || current.visibility;
           if (opens) await ctx.db.tx(await libraryWrites(ctx, userId, { parentId: folderId2 }, visibility2));
-          return replaceNote(ctx, userId, current, body.version, { title, content, tags, properties, icon, visibility: visibility2, folderId: folderId2 });
+          return replaceNote(
+            ctx,
+            userId,
+            current,
+            body.version,
+            { title, content, tags, properties, icon, visibility: visibility2, folderId: folderId2 },
+            { force: Boolean(body.new_id) }
+          );
         }
-        const noteId = randomUUID();
+        const { noteId, made } = await draftNote(ctx, userId, body);
+        if (made) return handle2(action, { ...req, body: { ...body, id: noteId, version: made.version } }, ctx);
         const visibility = body.visibility || "private";
         const folderId = body.folder_id || null;
         if (folderId) await folderForWrite(ctx, userId, folderId);
         if (visibility === "public" && folderId) await ctx.db.tx(await libraryWrites(ctx, userId, { parentId: folderId }, visibility));
-        await ctx.db.exec(
-          `INSERT INTO notes (id, owner_id, title, content, tags, properties, icon, visibility, folder_id, created_at,
-      updated_at, burst_at, edited_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, json_array(?))`,
-          noteId,
-          userId,
-          title,
-          content,
-          tags ?? "[]",
-          properties ?? "[]",
-          icon ?? null,
-          visibility,
-          folderId,
-          now,
-          now,
-          now,
-          userId
-        );
+        try {
+          await ctx.db.exec(
+            `INSERT INTO notes (id, owner_id, title, content, tags, properties, icon, visibility, folder_id, created_at,
+        updated_at, burst_at, edited_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, json_array(?))`,
+            noteId,
+            userId,
+            title,
+            content,
+            tags ?? "[]",
+            properties ?? "[]",
+            icon ?? null,
+            visibility,
+            folderId,
+            now,
+            now,
+            now,
+            userId
+          );
+        } catch (error) {
+          if (await madeMeanwhile(ctx, userId, body)) return handle2(action, req, ctx);
+          throw error;
+        }
         await uploads.track(ctx, "", content);
         return owned(ctx, userId, noteId);
       }
@@ -11910,10 +12690,12 @@ ${propertyText(note.properties)}`);
         return { archived: true };
       }
       if (action === "link") return createTripLink(ctx, userId, body);
+      if (action === "trip_library") return tripLibrary(ctx, userId, query);
+      if (action === "trip_add") return tripAdd(ctx, userId, body);
       fail(404, "Unknown route.");
     }
     async function deleteUserData2(ctx, userId) {
-      await ctx.db.tx([
+      await previews.forget(ctx, () => ctx.db.tx([
         { sql: "DELETE FROM trip_note_intents WHERE owner_id = ?", args: [userId] },
         { sql: "DELETE FROM asset_uploads WHERE owner_id = ?", args: [userId] },
         { sql: "DELETE FROM request_parts WHERE owner_id = ?", args: [userId] },
@@ -11954,7 +12736,7 @@ ${propertyText(note.properties)}`);
         { sql: "DELETE FROM folders WHERE owner_id = ?", args: [userId] },
         { sql: "DELETE FROM notes WHERE owner_id = ?", args: [userId] },
         FOLDERS_CHANGED
-      ]);
+      ]));
     }
     async function exportUserData2(ctx, userId) {
       const [
@@ -12008,14 +12790,17 @@ ${propertyText(note.properties)}`);
       };
     }
     var json = (status, value) => ({ status, headers: { "content-type": "application/json" }, body: JSON.stringify(value) });
+    function problemOf(error) {
+      console.error("[Fieldnotes] request failed:", error instanceof Error ? error.stack : String(error));
+      return error instanceof Problem ? error : /RESOURCE_FORBIDDEN|PERMISSION_DENIED/.test(error?.message) ? new Problem(403, "You do not have permission to do this.") : /rate limit exceeded/i.test(error?.message) ? new Problem(503, "Fieldnotes is busy. Try again in a moment.") : error?.status >= 400 && error.status < 500 ? new Problem(error.status, String(error.message)) : null;
+    }
+    var envelope = (problem) => ({ error: problem.message, status: problem.status, template: problem.template, params: problem.params });
     async function respond2(fn) {
       try {
         return json(200, await fn());
       } catch (error) {
-        console.error("[Fieldnotes] request failed:", error instanceof Error ? error.stack : String(error));
-        const problem = error instanceof Problem ? error : /RESOURCE_FORBIDDEN|PERMISSION_DENIED/.test(error?.message) ? new Problem(403, "You do not have permission to do this.") : /rate limit exceeded/i.test(error?.message) ? new Problem(503, "Fieldnotes is busy. Try again in a moment.") : error?.status >= 400 && error.status < 500 ? new Problem(error.status, String(error.message)) : null;
-        if (!problem) return json(500, { error: "Request failed. Try again or check the plugin logs." });
-        return json(200, { error: problem.message, status: problem.status, template: problem.template, params: problem.params });
+        const problem = problemOf(error);
+        return problem ? json(200, envelope(problem)) : json(500, { error: "Request failed. Try again or check the plugin logs." });
       }
     }
     module2.exports = { initialize: initialize2, handle: handle2, tripAction: tripAction2, respond: respond2, deleteUserData: deleteUserData2, exportUserData: exportUserData2, trekVersion };
@@ -12028,13 +12813,15 @@ var { initialize, handle, tripAction, respond, deleteUserData, exportUserData } 
 var endpoints = [
   ["GET", "/notes", "list"],
   ["GET", "/folders", "folders"],
-  ["GET", "/reference", "reference"],
+  ["POST", "/references", "references"],
   ["GET", "/note", "read"],
   ["POST", "/save", "save"],
   ["POST", "/trip-intent", "trip_intent"],
   ["POST", "/trip-note", "trip_note"],
   ["POST", "/archive", "archive"],
   ["POST", "/link", "link"],
+  ["GET", "/trip-library", "trip_library"],
+  ["POST", "/trip-add", "trip_add"],
   ["GET", "/public", "public"],
   ["GET", "/asset", "asset"],
   ["POST", "/upload", "upload"],
@@ -12057,7 +12844,8 @@ var endpoints = [
   ["GET", "/deleted", "deleted"],
   ["POST", "/deleted", "deleted_action"],
   ["POST", "/assets", "assets"],
-  ["GET", "/host", "host"]
+  ["GET", "/host", "host"],
+  ["POST", "/previews", "previews"]
 ];
 module.exports = definePlugin({
   onLoad: initialize,
@@ -12069,7 +12857,8 @@ module.exports = definePlugin({
   })),
   exports: {
     // Only trip-scoped operations are exposed. The companion stamps `actor_id` from its signed-in request; it is accepted only
-    // for a member of the trip the acting user can open, and links stay tied to the authenticated Fieldnotes route.
+    // for a member of the trip the acting user can open, and links stay tied to the authenticated Fieldnotes routes: they choose
+    // from someone's private library, and the stamp cannot prove who that is.
     trip: (args2, ctx) => respond(() => tripAction(args2, ctx))
   },
   hooks: {

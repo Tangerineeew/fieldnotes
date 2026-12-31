@@ -1,18 +1,18 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
-const dns = require('node:dns/promises');
 const fs = require('node:fs');
-const https = require('node:https');
-const { isIP } = require('node:net');
 const path = require('node:path');
 const {
   assetBatch, maxImageBytes, maxPdfBytes, maxContentChars, maxContentBytes, maxPropertiesBytes, maxCommentChars, maxQuoteChars, quoteContextChars,
   maxTitleChars, maxIconChars, maxProperties, maxPropertyOptions, maxPropertyNameChars, maxPropertyTextChars, maxChecklistItems,
-  propertyColors
+  propertyColors, referenceBatch, tripAddBatch
 } = require('../shared/limits.json');
+const { imagePattern, linkPattern, previewKey, styledLinks, wikilinkPattern } = require('../shared/links.cjs');
 const { createAssets } = require('./assets.cjs');
 const { UUID, parseList } = require('./common.cjs');
+const { createFetch, TIMEOUT_MS } = require('./fetch.cjs');
+const { createPreviews } = require('./previews.cjs');
 const { rank } = require('./search.cjs');
 const { createTrekObjects } = require('./trek-objects.cjs');
 const { createCollab, personColor } = require('./collab.cjs');
@@ -27,6 +27,7 @@ class Problem extends Error {
   }
 }
 const fail = (status, message, params) => { throw new Problem(status, message, params); };
+const fetchPublic = createFetch({ fail });
 const number = (value) => {
   const n = Number(value);
   if (!Number.isSafeInteger(n) || n < 1) fail(400, 'Invalid trip or day identifier.');
@@ -58,22 +59,24 @@ const noteFields = (input) => {
   const tags = JSON.stringify([...new Set(input.tags.map((tag) => text(tag, 40, 'tag').trim()).filter(Boolean))]);
   return { title, content, tags };
 };
-// A note icon is either a short emoji/text or a small image the client has already cropped and encoded.
-const noteIcon = (value) => {
+// An icon is either a short emoji/text or a small image the client has already cropped and encoded; `invalid` and `badImage`
+// refuse the rest in the words of what it belongs to.
+const readIcon = (value, invalid, badImage = invalid) => {
   if (value === null || value === undefined || value === '') return null;
-  if (typeof value !== 'string') fail(400, 'Invalid note icon.');
+  if (typeof value !== 'string') invalid();
   if (value.startsWith('data:')) {
-    if (value.length > maxIconChars || !/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+=*$/.test(value))
-      fail(400, 'Note icon images must be PNG, JPEG, WebP or GIF under 100 KB.');
+    if (value.length > maxIconChars || !/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+=*$/.test(value)) badImage();
     return value;
   }
   const icon = value.trim();
-  if (!icon || Array.from(icon).length > 16 || /[<>]/.test(icon)) fail(400, 'Invalid note icon.');
+  if (!icon || Array.from(icon).length > 16 || /[<>]/.test(icon)) invalid();
   return icon;
 };
+const noteIcon = (value) => readIcon(value, () => fail(400, 'Invalid note icon.'),
+  () => fail(400, 'Note icon images must be PNG, JPEG, WebP or GIF under 100 KB.'));
 // Library and trip folders alike.
 const folderName = (value) => text(value, 80, 'folder name').trim() || fail(400, 'Folder name is required.');
-const folderIcon = (value) => (value ? text(value, 8, 'folder icon').trim() : null);
+const folderIcon = (value) => readIcon(value, () => fail(400, 'Invalid value: {field}.', { field: 'folder icon' }));
 const propertyValues = {
   text: (value) => text(value ?? '', maxPropertyTextChars, 'text property'),
   number: (value) => {
@@ -166,30 +169,29 @@ const decode = (row) => {
   const { edited_by: _editors, burst_at: _burst, archived_at: _deleted, ...note } = row;
   return { ...note, tags: parseList(row.tags), properties: parseList(row.properties ?? '[]'), visibility: row.visibility || 'private' };
 };
-const imagePattern = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+["'][^)]*["'])?\)/g;
 const tripFilePattern = /^fieldnotes:\/\/trip-file\/(\d{1,12})\/(\d{1,12})$/;
 const pageSize = 7;
 const maxListLimit = 500;
 const noteSorts = { name: (a, b, collator) => collator.compare(a.title, b.title),
   created: (a, b) => a.created_at.localeCompare(b.created_at),
   updated: (a, b) => a.updated_at.localeCompare(b.updated_at) };
-const hostNotAllowed = 'Image host is not allowed. Paste the image itself, or ask an admin to allow this host.';
 const maxSnapshotAssetsBytes = 32 * 1024 * 1024;
 // The SDK runs at most this many statements in one transaction.
 const TX_CAP = 100;
-// A snapshot is taken in one transaction: its link and snapshot rows, and a copy of each image.
-const maxSnapshotAssets = TX_CAP - 2;
+const maxSnapshotAssets = 98;
 const maxCommentsPerNote = 500;
 // What a note may show from `![alt](source)`, and how large: images, and PDFs, which the page draws with pdf.js.
 const assetLimits = { 'image/avif': maxImageBytes, 'image/gif': maxImageBytes, 'image/jpeg': maxImageBytes,
   'image/png': maxImageBytes, 'image/webp': maxImageBytes, 'application/pdf': maxPdfBytes };
-const allowedImageTypes = new Set(Object.keys(assetLimits).filter((type) => type.startsWith('image/')));
 
 function imageSources(content) {
   const sources = new Set();
   for (const match of String(content).matchAll(imagePattern)) sources.add(match[2]);
   return [...sources];
 }
+const isExternal = (source) => /^https:\/\//i.test(source);
+const previews = createPreviews({ fail, fetchPublic,
+  shownIn: (content) => [...styledLinks(content), ...imageSources(content).filter(isExternal).map(previewKey).filter(Boolean)] });
 
 // Null for any other source, including one naming no real trip or file, so a note holding it never fails to save.
 function tripFileSource(source) {
@@ -208,145 +210,16 @@ function imageData(content, name = 'image') {
   return { mimetype, size, content_base64: content.content_base64, data_url: `data:${mimetype};base64,${content.content_base64}` };
 }
 
-function ipv4Number(address) {
-  return address.split('.').reduce((value, part) => (value << 8) | Number(part), 0) >>> 0;
-}
-
-function inIpv4Range(address, network, prefix) {
-  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
-  return (ipv4Number(address) & mask) === (ipv4Number(network) & mask);
-}
-
-function ipv6Number(address) {
-  const normalized = address.toLowerCase().replace(/\.(\d+)(?=:|$)/g, '.$1');
-  const expanded = normalized.includes('.') ? normalized.replace(/([^:]+)$/, (_match, ipv4) => {
-    const parts = ipv4.split('.').map(Number);
-    if (parts.length !== 4 || parts.some((part) => part < 0 || part > 255)) return '';
-    return `${((parts[0] << 8) | parts[1]).toString(16)}:${((parts[2] << 8) | parts[3]).toString(16)}`;
-  }) : normalized;
-  const halves = expanded.split('::');
-  const left = halves[0] ? halves[0].split(':') : [];
-  const right = halves[1] ? halves[1].split(':') : [];
-  const missing = 8 - left.length - right.length;
-  if (missing < 0 || (halves.length === 1 && missing !== 0)) return null;
-  const groups = [...left, ...Array(missing).fill('0'), ...right];
-  if (groups.length !== 8 || groups.some((group) => !/^[0-9a-f]{1,4}$/.test(group))) return null;
-  return groups.reduce((value, group) => (value << 16n) | BigInt(`0x${group}`), 0n);
-}
-
-function isPublicAddress(address) {
-  if (isIP(address) === 4) {
-    const blocked = [
-      ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
-      ['172.16.0.0', 12], ['192.0.0.0', 24], ['192.0.2.0', 24], ['192.88.99.0', 24], ['192.168.0.0', 16],
-      ['198.18.0.0', 15], ['198.51.100.0', 24], ['203.0.113.0', 24], ['224.0.0.0', 4], ['240.0.0.0', 4],
-    ];
-    return !blocked.some(([network, prefix]) => inIpv4Range(address, network, prefix));
-  }
-  if (isIP(address) !== 6) return false;
-  const value = ipv6Number(address);
-  if (value === null || (value >> 125n) !== 1n) return false;
-  const inRange = (network, prefix) => {
-    const shift = BigInt(128 - prefix);
-    return value >> shift === ipv6Number(network) >> shift;
+// Pictures from other websites: a lookup giving one's image, or raising what went wrong with it; null for one not reached.
+async function externalImages(ctx, sources, options) {
+  const found = await previews.pictures(ctx, sources.filter(isExternal), options);
+  return (source) => {
+    const { data, error } = found.get(source) || {};
+    if (error) throw error;
+    if (!data) return null;
+    const [, mimetype, content] = /^data:([^;]+);base64,(.+)$/.exec(data);
+    return imageData({ mimetype, size: Buffer.byteLength(content, 'base64'), content_base64: content });
   };
-  return !inRange('2001:db8::', 32) && !inRange('2001::', 23) && !inRange('2002::', 16) && !inRange('3fff::', 20);
-}
-
-function externalUrl(raw) {
-  let url;
-  try { url = new URL(raw); } catch { fail(400, 'Invalid image URL.'); }
-  if (url.protocol !== 'https:' || url.username || url.password) fail(400, 'Only credential-free HTTPS images are allowed.');
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || (isIP(host) && !isPublicAddress(host))) {
-    fail(400, 'Private image hosts are not allowed.');
-  }
-  return url;
-}
-
-async function resolvePublicImageHost(url) {
-  const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  if (isIP(host)) return [{ address: host, family: isIP(host) }];
-  let addresses;
-  try { addresses = await dns.lookup(host, { all: true, verbatim: true }); }
-  catch (error) {
-    // TREK's egress guard refuses every host an admin has not allowed for this plugin.
-    if (/^egress:/.test(error?.message)) fail(403, hostNotAllowed);
-    fail(502, 'Image host could not be resolved.');
-  }
-  if (!addresses.length || addresses.some(({ address, family }) => !isPublicAddress(address) || isIP(address) !== family)) {
-    fail(400, 'Private image hosts are not allowed.');
-  }
-  return addresses;
-}
-
-function pinnedLookup(url, addresses) {
-  // The socket lookup must use only the addresses already checked above.
-  const expectedHost = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  return (hostname, options, callback) => {
-    if (typeof options === 'function') { callback = options; options = {}; }
-    const requestedHost = String(hostname).toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-    if (requestedHost !== expectedHost) return callback(new Error('Unexpected image host lookup.'));
-    const selected = options.family ? addresses.filter((entry) => entry.family === options.family) : addresses;
-    if (!selected.length) return callback(Object.assign(new Error('No pinned address for requested family.'), { code: 'EAI_ADDRFAMILY' }));
-    if (options.all) return callback(null, selected);
-    return callback(null, selected[0].address, selected[0].family);
-  };
-}
-
-function requestPinnedImage(url, addresses) {
-  const host = url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  const options = { agent: false, headers: { accept: 'image/*' }, signal: AbortSignal.timeout(8000) };
-  if (!isIP(host)) {
-    options.lookup = pinnedLookup(url, addresses);
-    options.servername = host;
-  }
-  return new Promise((resolve, reject) => {
-    const request = https.request(url, options, resolve);
-    request.once('error', (error) => reject(/^egress:/.test(error?.message) ? new Problem(403, hostNotAllowed) : error));
-    request.end();
-  });
-}
-
-async function readImageBody(response) {
-  const chunks = []; let size = 0;
-  for await (const chunk of response) {
-    size += chunk.length;
-    if (size > maxImageBytes) {
-      response.destroy();
-      fail(415, 'Image exceeds the size limit.');
-    }
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks, size);
-}
-
-async function fetchExternalImage(raw) {
-  let url = externalUrl(raw);
-  for (let redirects = 0; redirects <= 3; redirects += 1) {
-    const addresses = await resolvePublicImageHost(url);
-    const response = await requestPinnedImage(url, addresses);
-    if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
-      const location = response.headers.location;
-      response.destroy();
-      if (!location || redirects === 3) fail(502, 'Image redirect limit reached.');
-      url = externalUrl(new URL(location, url).href);
-      continue;
-    }
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      response.destroy();
-      fail(502, 'Image could not be loaded.');
-    }
-    const type = String(response.headers['content-type'] || '').toLowerCase().split(';')[0];
-    const length = Number(response.headers['content-length'] || 0);
-    if (!allowedImageTypes.has(type) || (length && length > maxImageBytes)) {
-      response.destroy();
-      fail(415, 'Unsupported image.');
-    }
-    const bytes = await readImageBody(response);
-    return imageData({ mimetype: type, size: bytes.length, content_base64: bytes.toString('base64') });
-  }
-  fail(502, 'Image could not be loaded.');
 }
 
 async function initialize(ctx) {
@@ -446,6 +319,14 @@ async function initialize(ctx) {
   await ctx.db.migrate('019_trip_recently_deleted', `ALTER TABLE trip_note_links ADD COLUMN removed_at TEXT;
   ALTER TABLE trip_note_links ADD COLUMN removed_by INTEGER;
   CREATE INDEX trip_note_links_removed ON trip_note_links(removed_at);`);
+  // A trip sends its reader to the library to write a note for it or, as `wants` says, to choose notes already there or to confirm
+  // something about `note_id`.
+  await ctx.db.migrate('020_trip_library_intents', `ALTER TABLE trip_note_intents ADD COLUMN wants TEXT;
+  ALTER TABLE trip_note_intents ADD COLUMN note_id TEXT;`);
+  // What a page said about itself when someone chose to show its link as a mention, bookmark or video; texts and small pictures.
+  await ctx.db.migrate('021_link_previews', `CREATE TABLE link_previews (
+    url TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL, blocked TEXT, bytes INTEGER NOT NULL,
+    fetched_at TEXT NOT NULL, checked_at TEXT NOT NULL, icon TEXT, image TEXT)`);
 }
 
 const roleValue = (role) => {
@@ -556,6 +437,18 @@ function noteAccessFromRows(userId, row, access) {
   return { folder, directRole, inheritedRole,
     role: Math.max(roleValue(directRole), inheritedRole, row.owner_id === userId ? 2 : 0), canRead, publicReadable };
 }
+// Someone holds a note that is theirs or shared with them, by itself or through a folder; public ones they merely can read.
+const holdsNote = (userId, row, rights) => row.owner_id === userId || Boolean(rights.directRole) || rights.inheritedRole > 0;
+const canShareLive = (userId, row, rights) => row.owner_id === userId || rights.publicReadable;
+// Where a note is, from the highest folder its reader can open: what is above that is not theirs to know.
+function readablePath(userId, folder, access) {
+  if (!folder?.role) return '';
+  const top = folder.publicPath ? folder.chain.length - 1
+    : folder.chain.findLastIndex((item) => item.owner_id === userId || access.folderCollaborators.has(item.id));
+  return folder.chain.slice(0, top + 1).map((item) => item.name).reverse().join('/');
+}
+// Image icons stay out of lists that only name notes: they are large, and a glyph stands in for them.
+const listIcon = (icon) => (icon && !icon.startsWith('data:') ? icon : null);
 
 // Single checks reuse the bulk rules, so who may read or edit is defined exactly once.
 async function folderAccess(ctx, userId, folderId) {
@@ -689,8 +582,10 @@ async function tripFolderAction(input, ctx, trip) {
   fail(400, 'Unknown trip folder action.');
 }
 
-// With `actorId`, live references also say whether that person may freeze them into a snapshot. Callers have checked the trip.
-async function tripNotes(ctx, trip, actorId = null) {
+// A trip's notes; callers have checked the trip.
+// `reader` is who asks, when a page needs to know which live notes they may freeze: null is someone TREK did not name, who finds out
+// on Fieldnotes' own page. Nothing else here depends on it.
+async function tripNotes(ctx, trip, reader) {
   const links = await ctx.db.query(`SELECT note_id, source_owner_id, mode, day_id, linked_at FROM trip_note_links
     WHERE trip_id = ? AND removed_at IS NULL ORDER BY linked_at, note_id`, trip.id);
   if (!links.length) return { trip, notes: [] };
@@ -703,8 +598,8 @@ async function tripNotes(ctx, trip, actorId = null) {
     ctx.db.query('SELECT * FROM notes WHERE id IN (SELECT value FROM json_each(?))', JSON.stringify(ids)),
     ctx.db.query('SELECT * FROM trip_note_snapshots WHERE trip_id = ?', trip.id),
   ]);
-  const access = actorId ? await listAccessData(ctx, actorId) : null;
-  const canSnapshot = (row) => Boolean(access && noteAccessFromRows(actorId, row, access).canRead);
+  const access = reader ? await listAccessData(ctx, reader) : null;
+  const canSnapshot = (row) => reader === null || Boolean(access && noteAccessFromRows(reader, row, access).canRead);
   const notesById = new Map(rows.map((row) => [row.id, { ...decode(row), can_snapshot: canSnapshot(row) }]));
   const snapshotsById = new Map(snapshots.map((row) => [row.note_id, decode(row)]));
   const notes = links.map((link) => {
@@ -866,8 +761,8 @@ async function collaboratorAction(input, ctx, userId) {
   const note = await owned(ctx, userId, input.note_id);
   if (input.action !== 'bulk_roles') fail(400, 'Unknown action.');
   const changes = await saveRoles(ctx, userId, 'note', note.id, input);
-  // A removed person's open editing session must not keep writing.
-  if (changes.some((change) => change.role === 'none')) collab.forget(note.id);
+  // An open editing session must not keep writing for someone who may no longer edit.
+  collab.forget(note.id);
   return { saved: changes.length };
 }
 
@@ -898,55 +793,91 @@ async function asset(ctx, userId, input) {
   }
   const uploaded = await uploads.read(ctx, source);
   if (uploaded) return { source, ...imageData(uploaded, 'uploaded image') };
-  if (/^https:\/\//i.test(source)) return { source, ...await fetchExternalImage(source) };
+  if (isExternal(source)) return { source, ...(await externalImages(ctx, [source], { room: Infinity }))(source) };
   fail(400, 'Unsupported image source.');
 }
 
 // Up to `assetBatch` of a note's images per request, behind one access check and one read: TREK caps how often a plugin may call
 // it, and a note full of images fetched one by one would run past that cap. A failed image comes back as its error; once a response
-// holds ASSET_BATCH_CHARS of data the rest is left for the next request.
+// holds ASSET_BATCH_CHARS of data, or a website took too long, the rest is left for the next request. Pictures from
+// other websites that a snapshot shows and has no copy of yet are copied into it here, so typing never waits for another website.
 const ASSET_BATCH_CHARS = 4 * 1024 * 1024;
 async function assets(ctx, userId, input) {
   if (!Array.isArray(input.sources) || !input.sources.length || input.sources.length > assetBatch) {
     fail(400, 'Invalid value: {field}.', { field: 'image source' });
   }
   const sources = [...new Set(input.sources.map((source) => text(source, 2048, 'image source')))];
-  const noteId = id(input.note_id); const tripId = assetTrip(input);
-  const shown = await shownImages(ctx, userId, noteId, tripId, input.version_id);
+  // A note not saved yet has no id, and shows what its writer uploaded.
+  const tripId = assetTrip(input); const noteId = tripId === null && !input.note_id ? null : id(input.note_id);
+  const shown = noteId ? await shownImages(ctx, userId, noteId, tripId, input.version_id) : await uploads.madeBy(ctx, userId, sources);
   const kept = tripId === null ? [] : await ctx.db.query(`SELECT source, mimetype, size, content_base64 FROM snapshot_assets
     WHERE trip_id = ? AND note_id = ? AND source IN (SELECT value FROM json_each(?))`, tripId, noteId, JSON.stringify(sources));
   const snapshots = new Map(kept.map((row) => [row.source, row]));
   const uploaded = await uploads.readMany(ctx, sources.filter((source) => shown.has(source) && !snapshots.has(source)));
-  const images = []; let chars = 0;
-  for (const [index, source] of sources.entries()) {
-    if (images.length && chars >= ASSET_BATCH_CHARS) return { images, rest: sources.slice(index) };
+  const held = [...snapshots.values(), ...uploaded.values()].reduce((total, row) => total + row.content_base64.length, 0);
+  const external = await externalImages(ctx, sources.filter((source) => shown.has(source) && !snapshots.has(source)),
+    { room: ASSET_BATCH_CHARS - held });
+  const images = []; const copies = []; const rest = []; let chars = 0;
+  for (const source of sources) {
+    if (images.length && chars >= ASSET_BATCH_CHARS) { rest.push(source); continue; }
     try {
       if (!shown.has(source)) fail(404, 'Image not found.');
       const image = snapshots.has(source) ? imageData(snapshots.get(source))
         : uploaded.has(source) ? imageData(uploaded.get(source), 'uploaded image')
           : uploads.isUpload(source) ? fail(404, 'This file was deleted.')
-            : /^https:\/\//i.test(source) ? await fetchExternalImage(source) : fail(400, 'Unsupported image source.');
+            : isExternal(source) ? external(source) : fail(400, 'Unsupported image source.');
+      if (!image) { rest.push(source); continue; }
       images.push({ source, data_url: image.data_url }); chars += image.data_url.length;
+      if (isExternal(source) && !snapshots.has(source)) copies.push({ source, ...image });
     } catch (error) {
       if (!(error instanceof Problem)) throw error;
       images.push({ source, error: error.message, status: error.status, template: error.template, params: error.params });
     }
   }
-  return { images, rest: [] };
+  if (tripId !== null && !input.version_id && copies.length) {
+    await ctx.db.tx(copies.flatMap((copy) => copyOps(tripId, noteId, [copy], roomFor(tripId, noteId, copy))));
+  }
+  return { images, rest };
+}
+
+// Previews of the links a note shows as a mention, bookmark or video. Reading returns only what is stored, and only for links in a
+// note the reader can open. `fetch` goes out for one address, which someone who may edit the note just chose; a note not saved yet
+// has no id and only its writer.
+// On a trip page neither answer rests on the companion's `actor_id`: TREK itself decides whether the person signed in may open
+// the trip (reading) or edit it (`requireTripEdit`, fetching), and a fetch carries nothing from any note.
+async function linkPreviews(ctx, userId, input, trip = null) {
+  if (!Array.isArray(input.urls) || !input.urls.length || input.urls.length > (input.fetch ? 1 : assetBatch)) {
+    fail(400, 'Invalid value: {field}.', { field: 'link' });
+  }
+  const urls = input.urls.map((url) => text(url, 2048, 'link'));
+  if (input.fetch) {
+    if (trip) {
+      await requireTripEdit(ctx, trip.id);
+      if ((await tripLink(ctx, trip.id, id(input.note_id))).mode !== 'snapshot') fail(404, 'Snapshot not found.');
+    } else if (input.note_id !== undefined) await editable(ctx, userId, input.note_id);
+    return { previews: await previews.fetch(ctx, urls[0]) };
+  }
+  const note = trip ? (await tripNotes(ctx, trip)).notes.find((item) => item.id === id(input.note_id) && !item.unavailable)
+    : await readable(ctx, userId, input.note_id);
+  if (!note) fail(404, 'Linked note not found.');
+  const shown = new Set(styledLinks(note.content));
+  return { previews: await previews.read(ctx, urls.filter((url) => shown.has(url))) };
 }
 
 // `keptBytes` counts the copies a snapshot already holds, so an edit cannot grow it past the same cap. A trip's own files are
-// copied only into a snapshot of that trip (`tripId`); a library note never reaches them.
-async function captureSnapshotAssets(ctx, sources, keptBytes = 0, tripId = null) {
+// copied only into a snapshot of that trip (`tripId`); a library note never reaches them. Other websites share one time limit, also
+// across notes given the same `signal`, so TREK gets its answer in time; what they do not send by then is copied once shown (`assets`).
+async function captureSnapshotAssets(ctx, sources, { keptBytes = 0, tripId = null, signal = AbortSignal.timeout(TIMEOUT_MS) } = {}) {
   if (sources.length > maxSnapshotAssets) fail(400, 'A snapshot can include at most {count} images.', { count: maxSnapshotAssets });
   const assets = []; let totalBytes = keptBytes;
+  const external = await externalImages(ctx, sources, { room: Math.ceil((maxSnapshotAssetsBytes - keptBytes) * 4 / 3), signal });
   for (const source of sources) {
     const file = tripFileSource(source);
     if (file && file.tripId !== tripId) continue;
     let image;
     try {
       let content = file ? await ctx.files.getContent(file.tripId, file.fileId) : await uploads.read(ctx, source);
-      if (!content && /^https:\/\//i.test(source)) content = await fetchExternalImage(source);
+      if (!content && isExternal(source)) content = external(source);
       if (!content) continue;
       image = imageData(content, file ? 'trip file' : 'image');
     } catch (error) {
@@ -970,41 +901,88 @@ const freezeOps = (tripId, note, assets, capturedAt) => [
     captured_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, args: [tripId, note.id, note.title, note.content, JSON.stringify(note.tags),
     JSON.stringify(note.properties), note.icon ?? null, note.version, note.updated_at, note.visibility, capturedAt] },
   ...copyOps(tripId, note.id, assets)];
-// A snapshot's image copies; with `guard` (SQL and its args) each is written only while the guard holds.
-const copyOps = (tripId, noteId, assets, guard = null) => assets.map((copy) => ({
+// A snapshot's image copies, however many, in one write; with `guard` (SQL and its args) they are written only while it holds.
+const copyOps = (tripId, noteId, assets, guard = null) => (assets.length ? [{
   sql: `INSERT OR REPLACE INTO snapshot_assets (trip_id, note_id, source, mimetype, size, content_base64)
-    SELECT ?, ?, ?, ?, ?, ?${guard ? ` WHERE ${guard.sql}` : ''}`,
-  args: [tripId, noteId, copy.source, copy.mimetype, copy.size, copy.content_base64, ...(guard?.args || [])] }));
+    SELECT ?, ?, * FROM (VALUES ${assets.map(() => '(?, ?, ?, ?)').join(', ')})${guard ? ` WHERE ${guard.sql}` : ''}`,
+  args: [tripId, noteId, ...assets.flatMap((copy) => [copy.source, copy.mimetype, copy.size, copy.content_base64]),
+    ...(guard?.args || [])] }] : []);
+// A guard for `copyOps`: the note is a snapshot there, whose copies have room for one more.
+const roomFor = (tripId, noteId, { size }) => ({ sql: `EXISTS (SELECT 1 FROM trip_note_snapshots WHERE trip_id = ? AND note_id = ?)
+    AND (SELECT COALESCE(SUM(size), 0) FROM snapshot_assets WHERE trip_id = ? AND note_id = ?) + ? <= ?`,
+args: [tripId, noteId, tripId, noteId, size, maxSnapshotAssetsBytes] });
 // Runs writes too many for one transaction in as many as they need.
 async function inBatches(ctx, ops) {
   for (let at = 0; at < ops.length; at += TX_CAP) await ctx.db.tx(ops.slice(at, at + TX_CAP));
 }
 
-// The page a trip opens to write a new note takes the trip it came from, if it asks within ten minutes.
+// The page a trip opens to write a new note, or to choose notes from the library, takes the trip it came from, if it asks within
+// ten minutes. Everything after that is the page's own signed-in requests, so the companion's word opens a page and nothing else.
 const INTENT_TTL_MS = 10 * 60 * 1000;
-async function beginTripNote(ctx, trip, actorId, input) {
-  await requireTripEdit(ctx, trip.id);
+async function stageIntent(ctx, trip, actorId, { folderId = null, wants = null, noteId = null }) {
   const ownerId = await tripActor(ctx, trip, actorId);
-  const tripFolderId = input.trip_folder_id ? (await tripFolder(ctx, trip.id, input.trip_folder_id)).id : null;
-  await ctx.db.exec(`INSERT OR REPLACE INTO trip_note_intents (owner_id, trip_id, trip_folder_id, created_at)
-    VALUES (?, ?, ?, ?)`, ownerId, trip.id, tripFolderId, new Date().toISOString());
+  await ctx.db.exec(`INSERT OR REPLACE INTO trip_note_intents (owner_id, trip_id, trip_folder_id, created_at, wants, note_id)
+    VALUES (?, ?, ?, ?, ?, ?)`, ownerId, trip.id, folderId, new Date().toISOString(), wants, noteId);
   return { staged: true };
 }
+async function beginTripNote(ctx, trip, actorId, input) {
+  await requireTripEdit(ctx, trip.id);
+  const folderId = input.trip_folder_id ? (await tripFolder(ctx, trip.id, input.trip_folder_id)).id : null;
+  return stageIntent(ctx, trip, actorId, { folderId, wants: input.action === 'begin_library' ? 'library' : null });
+}
+// What a trip page may ask to have confirmed here, each with its own check of the note, made for the person signed in.
+const CONFIRMED = { snapshot_convert: noteToFreeze, deleted_recover: noteToShareLive };
 
 async function takeTripNoteIntent(ctx, userId) {
-  const [intent] = await ctx.db.query('SELECT trip_id, trip_folder_id, created_at FROM trip_note_intents WHERE owner_id = ?', userId);
+  const [intent] = await ctx.db.query("SELECT * FROM trip_note_intents WHERE owner_id = ? AND wants IS NOT 'open'", userId);
   if (!intent) return null;
   await ctx.db.exec('DELETE FROM trip_note_intents WHERE owner_id = ?', userId);
   if (Date.now() - Date.parse(intent.created_at) > INTENT_TTL_MS) return null;
   try {
     const trip = await checkTrip(ctx, intent.trip_id);
     await requireTripEdit(ctx, trip.id);
-    return { tripId: trip.id, tripFolderId: intent.trip_folder_id || null, title: trip.title };
+    const taken = { tripId: trip.id, tripFolderId: intent.trip_folder_id || null, title: trip.title,
+      ...(intent.wants ? { wants: intent.wants } : {}) };
+    if (!CONFIRMED[intent.wants]) return taken;
+    try {
+      const note = await CONFIRMED[intent.wants](ctx, userId, intent.note_id);
+      return { ...taken, note: { id: note.id, title: note.title } };
+    } catch (error) {
+      if (!(error instanceof Problem)) throw error;
+      return { ...taken, refused: envelope(error) };
+    }
   } catch (error) {
     if (error instanceof Problem && [403, 404].includes(error.status)) return null;
     throw error;
   }
 }
+
+// The other way round: the note someone chose in the library to read on a trip's page, which TREK keeps apart from the library's.
+async function takeNoteToOpen(ctx, trip, actorId) {
+  const ownerId = await tripActor(ctx, trip, actorId);
+  const [intent] = await ctx.db.query("SELECT * FROM trip_note_intents WHERE owner_id = ? AND trip_id = ? AND wants = 'open'",
+    ownerId, trip.id);
+  if (!intent) return { note_id: null };
+  await ctx.db.exec('DELETE FROM trip_note_intents WHERE owner_id = ?', ownerId);
+  return { note_id: Date.now() - Date.parse(intent.created_at) > INTENT_TTL_MS ? null : intent.note_id };
+}
+
+// The page names a new note itself (`new_id`), so one sent again because the first answer never came is found here, and saved over
+// rather than made twice. An id that is somebody else's, or that a trip still holds for a note deleted for good, is refused. Pages
+// and callers that name none get a fresh id.
+async function draftNote(ctx, userId, input) {
+  if (!input.new_id) return { noteId: randomUUID() };
+  const noteId = id(input.new_id);
+  const [made] = await ctx.db.query('SELECT * FROM notes WHERE id = ?', noteId);
+  if (made?.owner_id === userId) return { noteId, made: decode(made) };
+  if (made || (await ctx.db.query('SELECT 1 FROM trip_note_links WHERE note_id = ?', noteId)).length) {
+    fail(400, 'Invalid value: {field}.', { field: 'note' });
+  }
+  return { noteId };
+}
+
+// Whether another copy of the same request made the note after this one looked, which then saves over it as a later one would.
+const madeMeanwhile = async (ctx, userId, input) => Boolean((await draftNote(ctx, userId, input)).made);
 
 async function createTripNote(ctx, userId, input) {
   const trip = await checkTrip(ctx, input.trip_id);
@@ -1015,7 +993,11 @@ async function createTripNote(ctx, userId, input) {
   const libraryFolderId = input.library_folder_id ? id(input.library_folder_id) : null;
   if (libraryFolderId) await folderForWrite(ctx, userId, libraryFolderId);
   const tripFolderId = input.trip_folder_id ? (await tripFolder(ctx, trip.id, input.trip_folder_id)).id : null;
-  const noteId = randomUUID(); const now = new Date().toISOString();
+  const { noteId, made } = await draftNote(ctx, userId, input); const now = new Date().toISOString();
+  if (made) {
+    return replaceNote(ctx, userId, made, made.version, { title, content, tags, properties, icon, folderId: libraryFolderId },
+      { force: true });
+  }
   const ops = [
     { sql: `INSERT INTO notes (id, owner_id, title, content, tags, properties, icon, visibility, folder_id, created_at, updated_at,
       burst_at, edited_by) VALUES (?, ?, ?, ?, ?, ?, ?, 'private', ?, ?, ?, ?, json_array(?))`,
@@ -1027,40 +1009,111 @@ async function createTripNote(ctx, userId, input) {
     ops.push({ sql: 'INSERT INTO trip_note_folders (trip_id, note_id, folder_id) VALUES (?, ?, ?)',
       args: [trip.id, noteId, tripFolderId] });
   }
-  await ctx.db.tx([...ops, ...uploads.referenceOps('', content)]);
+  try { await ctx.db.tx([...ops, ...uploads.referenceOps('', content)]); } catch (error) {
+    if (await madeMeanwhile(ctx, userId, input)) return createTripNote(ctx, userId, input);
+    throw error;
+  }
   return owned(ctx, userId, noteId);
 }
 
+// Puts notes into a trip, each on its own, so one that cannot be added leaves the others in; callers have checked the trip and
+// that it may be edited. Whether each note may be read and shared the chosen way is checked here, whatever the page showed.
+// Returns the error of every note, or null for those added.
+async function addToTrip(ctx, userId, trip, wanted, { dayId = null, folderId = null } = {}) {
+  const ids = JSON.stringify(wanted.map((item) => item.note_id));
+  const [rows, links, access] = await Promise.all([
+    ctx.db.query('SELECT * FROM notes WHERE archived = 0 AND id IN (SELECT value FROM json_each(?))', ids),
+    ctx.db.query('SELECT note_id, removed_at FROM trip_note_links WHERE trip_id = ? AND note_id IN (SELECT value FROM json_each(?))',
+      trip.id, ids),
+    listAccessData(ctx, userId),
+  ]);
+  const signal = AbortSignal.timeout(TIMEOUT_MS);
+  const add = async ({ note_id: noteId, mode }) => {
+    const row = rows.find((item) => item.id === noteId);
+    const rights = row && noteAccessFromRows(userId, row, access);
+    if (!rights?.canRead) fail(404, 'Note not found.');
+    // A live reference keeps following the note, so collaborators may only share what is already public; a snapshot is a copy.
+    if (mode === 'live' && !canShareLive(userId, row, rights))
+      fail(403, 'Only the owner can share a private note live. Import a snapshot instead.');
+    const existing = links.find((item) => item.note_id === noteId);
+    if (existing?.removed_at)
+      fail(409, 'This note is in the trip’s Recently deleted. Recover it there, or delete it permanently first.');
+    if (existing) fail(409, 'Already linked. Remove the existing link before replacing it.');
+    const note = decode(row); const linkedAt = new Date().toISOString();
+    await ctx.db.tx([
+      { sql: `INSERT INTO trip_note_links (trip_id, note_id, source_owner_id, linked_by, mode, day_id, linked_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`, args: [trip.id, note.id, note.owner_id, userId, mode, dayId, linkedAt] },
+      ...(folderId ? [{ sql: 'INSERT OR REPLACE INTO trip_note_folders (trip_id, note_id, folder_id) VALUES (?, ?, ?)',
+        args: [trip.id, note.id, folderId] }] : []),
+      ...(mode === 'snapshot'
+        ? freezeOps(trip.id, note, await captureSnapshotAssets(ctx, imageSources(note.content), { signal }), linkedAt) : []),
+    ]).catch((error) => {
+      if (/UNIQUE constraint failed: trip_note_links\.trip_id, trip_note_links\.note_id/.test(error.message)) {
+        fail(409, 'Already linked. Remove the existing link before replacing it.');
+      }
+      throw error;
+    });
+  };
+  const errors = [];
+  for (const item of wanted) errors.push(await add(item).then(() => null, (error) => error));
+  return errors;
+}
+const linkMode = (mode) => (['live', 'snapshot'].includes(mode) ? mode : fail(400, 'Choose live reference or snapshot.'));
+
 async function createTripLink(ctx, userId, input) {
-  const note = await readable(ctx, userId, input.note_id);
+  const wanted = { note_id: id(input.note_id), mode: linkMode(input.mode) };
   const trip = await checkTrip(ctx, input.trip_id);
   const dayId = await checkDay(ctx, trip.id, input.day_id);
-  if (!['live', 'snapshot'].includes(input.mode)) fail(400, 'Choose live reference or snapshot.');
-  // A live reference keeps following the note, so collaborators may only share what is already public; a snapshot is a copy.
-  if (input.mode === 'live' && note.owner_id !== userId && !(await noteAccess(ctx, userId, note)).publicReadable)
-    fail(403, 'Only the owner can share a private note live. Import a snapshot instead.');
   await requireTripEdit(ctx, trip.id);
-  const [existing] = await ctx.db.query('SELECT removed_at FROM trip_note_links WHERE trip_id = ? AND note_id = ?', trip.id, note.id);
-  if (existing?.removed_at) fail(409, 'This note is in the trip’s Recently deleted. Recover it there, or delete it permanently first.');
-  if (existing) fail(409, 'Already linked. Remove the existing link before replacing it.');
-  const linkedAt = new Date().toISOString();
-  const ops = [{ sql: `INSERT INTO trip_note_links (trip_id, note_id, source_owner_id, linked_by, mode, day_id, linked_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)`, args: [trip.id, note.id, note.owner_id, userId, input.mode, dayId, linkedAt] }];
-  if (input.mode === 'snapshot') {
-    ops.push(...freezeOps(trip.id, note, await captureSnapshotAssets(ctx, imageSources(note.content)), linkedAt));
-  }
-  try { await ctx.db.tx(ops); }
-  catch (error) {
-    if (/UNIQUE constraint failed: trip_note_links\.trip_id, trip_note_links\.note_id/.test(error.message)) {
-      fail(409, 'Already linked. Remove the existing link before replacing it.');
-    }
-    throw error;
-  }
+  const [error] = await addToTrip(ctx, userId, trip, [wanted], { dayId });
+  if (error) throw error;
   return { linked: true };
 }
 
+// The notes someone may bring into a trip they can edit, latest first or best matches first: their own and those shared with
+// them, and, once they search, everyone's public ones. It only helps to choose; adding checks each note again.
+const TRIP_LIBRARY_LIMIT = 50;
+async function tripLibrary(ctx, userId, { trip_id: tripId, q }) {
+  const trip = await checkTrip(ctx, tripId);
+  await requireTripEdit(ctx, trip.id);
+  const search = text(q || '', 120, 'search').trim();
+  const [rows, links, access] = await Promise.all([
+    ctx.db.query(`SELECT id, owner_id, title, tags, properties, icon, visibility, folder_id${search ? ', content' : ''}
+      FROM notes WHERE archived = 0 ORDER BY updated_at DESC, id`),
+    ctx.db.query('SELECT note_id, removed_at FROM trip_note_links WHERE trip_id = ?', trip.id),
+    listAccessData(ctx, userId),
+  ]);
+  const held = new Map(links.map((link) => [link.note_id, link.removed_at ? 'deleted' : 'linked']));
+  const found = rows.flatMap((row) => {
+    let rights;
+    try { rights = noteAccessFromRows(userId, row, access); } catch { return []; }
+    if (!holdsNote(userId, row, rights) && !(search && rights.publicReadable)) return [];
+    const note = decode(row);
+    const match = rank(search, { ...note, content: row.content ?? '' }, `${note.tags.join('\n')}\n${propertyText(note.properties)}`);
+    return match ? [{ row, rights, score: match.score }] : [];
+  }).sort((a, b) => b.score - a.score);
+  return { has_more: found.length > TRIP_LIBRARY_LIMIT, notes: found.slice(0, TRIP_LIBRARY_LIMIT).map(({ row, rights }) => ({
+    id: row.id, title: row.title, icon: listIcon(row.icon), path: readablePath(userId, rights.folder, access),
+    private: !rights.publicReadable, snapshot_only: !canShareLive(userId, row, rights), in_trip: held.get(row.id) ?? null })) };
+}
+
+async function tripAdd(ctx, userId, input) {
+  if (!Array.isArray(input.notes) || !input.notes.length || input.notes.length > tripAddBatch)
+    fail(400, 'Invalid value: {field}.', { field: 'note' });
+  const wanted = [...new Map(input.notes.map((item) => [id(item?.note_id), linkMode(item.mode)]))]
+    .map(([noteId, mode]) => ({ note_id: noteId, mode }));
+  const trip = await checkTrip(ctx, input.trip_id);
+  await requireTripEdit(ctx, trip.id);
+  const folderId = input.trip_folder_id ? (await tripFolder(ctx, trip.id, input.trip_folder_id)).id : null;
+  const errors = await addToTrip(ctx, userId, trip, wanted, { folderId });
+  return { added: wanted.filter((_item, at) => !errors[at]).map((item) => item.note_id),
+    failed: wanted.flatMap((item, at) => (errors[at] ? [{ note_id: item.note_id,
+      ...envelope(problemOf(errors[at]) || new Problem(500, 'Request failed. Try again or check the plugin logs.')) }] : [])) };
+}
+
 // The companion route stamps `actor_id` from its own authenticated request, and Fieldnotes' route from its session; either
-// way the person must belong to the trip the acting user opened.
+// way the person must belong to the trip the acting user opened. Any plugin can call the export with a number of its choosing,
+// so this only records who did something; what depends on someone's rights to a private note asks `signedInUser`.
 async function tripActor(ctx, trip, actorId) {
   const userId = Number(actorId);
   if (!Number.isSafeInteger(userId) || userId < 1) fail(401, 'Sign in first.');
@@ -1069,14 +1122,21 @@ async function tripActor(ctx, trip, actorId) {
   return userId;
 }
 
+// Who is signed in, told by TREK rather than by the plugin that called: it marks the trips they own among those they can open. Null
+// for someone who owns none, whom no other answer from TREK names.
+async function signedInUser(ctx) {
+  const own = (await ctx.trips.listMine()).find((trip) => Number(trip.is_owner) === 1);
+  return own ? Number(own.user_id) : null;
+}
+
 async function tripLink(ctx, tripId, noteId) {
   const [link] = await ctx.db.query('SELECT * FROM trip_note_links WHERE trip_id = ? AND note_id = ? AND removed_at IS NULL',
     tripId, noteId);
   return link || fail(404, 'Linked note not found.');
 }
 
-async function tripNote(ctx, trip, noteId, actorId) {
-  const note = (await tripNotes(ctx, trip, actorId)).notes.find((item) => item.id === noteId);
+async function tripNote(ctx, trip, noteId) {
+  const note = (await tripNotes(ctx, trip)).notes.find((item) => item.id === noteId);
   return note || fail(404, 'Linked note not found.');
 }
 
@@ -1098,21 +1158,18 @@ async function saveSnapshot(ctx, trip, input, actorId, { force = false } = {}) {
   const kept = stored.filter((row) => sources.includes(row.source));
   const keptSources = new Set(kept.map((row) => row.source));
   const added = await captureSnapshotAssets(ctx, sources.filter((source) => !keptSources.has(source)),
-    kept.reduce((total, row) => total + row.size, 0), trip.id);
+    { keptBytes: kept.reduce((total, row) => total + row.size, 0), tripId: trip.id });
   // Every write is guarded by the version read above, so a concurrent save leaves this one without effect.
   const guard = { sql: 'EXISTS (SELECT 1 FROM trip_note_snapshots WHERE trip_id = ? AND note_id = ? AND version = ?)',
     args: [trip.id, noteId, current.version] };
   const now = new Date().toISOString(); const key = snapshotKey(trip.id, noteId);
-  const copies = copyOps(trip.id, noteId, added, guard);
-  const writes = [...snapshotHistory.beforeWrite(key, actorId, { force, version: current.version }),
+  await ctx.db.tx([...copyOps(trip.id, noteId, added, guard),
+    ...snapshotHistory.beforeWrite(key, actorId, { force, version: current.version }),
     { sql: `UPDATE trip_note_snapshots SET title = ?, content = ?, properties = COALESCE(?, properties),
       icon = CASE WHEN ? THEN ? ELSE icon END, version = version + 1, updated_at = ?
       WHERE trip_id = ? AND note_id = ? AND version = ?`,
-    args: [title, content, properties, icon !== undefined ? 1 : 0, icon ?? null, now, ...guard.args] }];
-  // Copies too many to share the save's transaction go ahead in transactions of their own, under the same guard.
-  if (copies.length + writes.length > TX_CAP) await inBatches(ctx, copies.splice(0));
-  await ctx.db.tx([...copies, ...writes]);
-  const saved = await tripNote(ctx, trip, noteId, actorId);
+    args: [title, content, properties, icon !== undefined ? 1 : 0, icon ?? null, now, ...guard.args] }]);
+  const saved = await tripNote(ctx, trip, noteId);
   if (saved.updated_at !== now) fail(409, 'This note changed. Reload before saving.');
   await snapshotCollab.external(ctx, { ...saved, id: key });
   return saved;
@@ -1128,16 +1185,29 @@ async function restoreSnapshot(ctx, actorId, key, input) {
 
 // Freezing follows the rule for importing a snapshot: only someone who can read the note in Fieldnotes may keep a copy,
 // so a live reference to someone else's private note still lapses when its author leaves.
-async function convertToSnapshot(ctx, trip, input, actorId) {
-  await requireTripEdit(ctx, trip.id);
-  const noteId = id(input.note_id);
-  const link = await tripLink(ctx, trip.id, noteId);
-  if (link.mode !== 'live') fail(409, 'This note is already a snapshot.');
-  const note = await readable(ctx, actorId, noteId).catch((error) => {
+async function noteToFreeze(ctx, reader, noteId) {
+  return readable(ctx, reader, noteId).catch((error) => {
     if (error instanceof Problem && error.status === 404)
       fail(403, 'Only people who can read this note in Fieldnotes can turn it into a snapshot.');
     throw error;
   });
+}
+// Runs `check` for `reader`. When TREK did not name them (null), only what anyone may do passes; the rest is left for Fieldnotes'
+// own page to confirm, and `staged` tells the trip page to open it. Only one can wait there, so a page asking about several says
+// `stage: false`, and none is left behind to come up later.
+async function checkOrStage(ctx, trip, { reader, sender, wants, noteId, stage, check }) {
+  try { return { note: await check(ctx, reader, noteId) }; } catch (error) {
+    if (reader !== null || !(error instanceof Problem) || error.status !== 403) throw error;
+    return stage === false ? { staged: false } : stageIntent(ctx, trip, sender, { wants, noteId });
+  }
+}
+async function convertToSnapshot(ctx, trip, input, { reader, sender }) {
+  await requireTripEdit(ctx, trip.id);
+  const noteId = id(input.note_id);
+  const link = await tripLink(ctx, trip.id, noteId);
+  if (link.mode !== 'live') fail(409, 'This note is already a snapshot.');
+  const { note, ...staged } = await checkOrStage(ctx, trip, { reader, sender, wants: input.action, noteId, check: noteToFreeze });
+  if (!note) return staged;
   const assets = await captureSnapshotAssets(ctx, imageSources(note.content));
   await ctx.db.tx([
     ...freezeOps(trip.id, note, assets, new Date().toISOString()),
@@ -1147,7 +1217,7 @@ async function convertToSnapshot(ctx, trip, input, actorId) {
     if (/UNIQUE constraint failed: trip_note_snapshots/.test(error.message)) fail(409, 'This note is already a snapshot.');
     throw error;
   });
-  return tripNote(ctx, trip, noteId, actorId);
+  return tripNote(ctx, trip, noteId);
 }
 
 const commentBody = (value) => {
@@ -1238,6 +1308,8 @@ async function tripAction(raw, ctx, authenticatedUserId = null) {
       return trip ? [{ id: link.trip_id, title: trip.title, mode: link.mode, day_id: link.day_id }] : [];
     });
   }
+  // `reader` decides what someone's rights to a private note allow; `sender` is only who the calling plugin says it is.
+  const whoAsks = async () => ({ sender, reader: authenticatedUserId ?? await signedInUser(ctx) });
   const tripId = number(input.trip_id);
   if (['collab', 'snapshot_history', 'snapshot_version', 'snapshot_restore'].includes(input.action)) {
     // Every check runs inside the snapshot's own `editable`, which co-editing caches, so a sync costs no extra trip lookups.
@@ -1257,7 +1329,7 @@ async function tripAction(raw, ctx, authenticatedUserId = null) {
     return tripFolderAction(input, ctx, trip);
   }
   if (input.action === 'list') {
-    const listed = await tripNotes(ctx, trip, sender ? await tripActor(ctx, trip, sender) : null);
+    const listed = await tripNotes(ctx, trip, sender ? (await whoAsks()).reader : undefined);
     const search = text(input.q || '', 120, 'search');
     if (!search) return listed;
     // On a trip page search covers the notes shared with it, best matches first; ones the reader cannot open never match.
@@ -1267,10 +1339,17 @@ async function tripAction(raw, ctx, authenticatedUserId = null) {
     });
     return { ...listed, notes: found.sort((a, b) => b.score - a.score).map(({ score: _score, ...note }) => note) };
   }
-  if (input.action === 'begin_note') return beginTripNote(ctx, trip, sender, input);
+  if (['begin_note', 'begin_library'].includes(input.action)) return beginTripNote(ctx, trip, sender, input);
+  if (input.action === 'open_note') return stageIntent(ctx, trip, sender, { wants: 'open', noteId: id(input.note_id) });
+  if (input.action === 'take_note') return takeNoteToOpen(ctx, trip, sender);
   if (input.action === 'days') return ctx.trips.getDays(tripId);
+  if (input.action === 'previews') return linkPreviews(ctx, null, input, trip);
   // Links on a trip page resolve, suggest and point back among the notes shared with that trip.
-  if (input.action === 'reference') return resolveReference(ctx, null, input.ref, trip, input.embed === true);
+  if (input.action === 'reference') {
+    if (input.refs !== undefined) return resolveReferences(ctx, null, input, trip);
+    // A trip page from before 0.3.6 asks for one link at a time; this can go once no trip runs one.
+    return (await resolveReferences(ctx, null, { refs: [input.ref], embeds: input.embed === true ? [input.ref] : [] }, trip)).references[0];
+  }
   if (input.action === 'link_targets') {
     return linkTargets(ctx, null, { q: input.q, exclude: input.exclude, trip, headings: input.headings === true });
   }
@@ -1315,13 +1394,12 @@ async function tripAction(raw, ctx, authenticatedUserId = null) {
   }
   if (['deleted', 'deleted_recover', 'deleted_delete'].includes(input.action)) {
     await requireTripEdit(ctx, tripId);
-    return tripDeletedAction(ctx, trip, await tripActor(ctx, trip, sender), input);
+    return tripDeletedAction(ctx, trip, whoAsks, input);
   }
-  if (['comments', 'comment_add', 'comment_edit', 'comment_delete', 'comment_resolve', 'snapshot_save', 'snapshot_convert',
-    'upload'].includes(input.action)) {
+  if (input.action === 'snapshot_convert') return convertToSnapshot(ctx, trip, input, await whoAsks());
+  if (['comments', 'comment_add', 'comment_edit', 'comment_delete', 'comment_resolve', 'snapshot_save', 'upload'].includes(input.action)) {
     const actorId = await tripActor(ctx, trip, sender);
     if (input.action === 'snapshot_save') return saveSnapshot(ctx, trip, input, actorId);
-    if (input.action === 'snapshot_convert') return convertToSnapshot(ctx, trip, input, actorId);
     // Only snapshot editors upload from a trip; the image is copied into the snapshot when it is saved.
     if (input.action === 'upload') { await requireTripEdit(ctx, tripId); return uploads.upload(ctx, actorId, input); }
     return commentAction(input, ctx, trip, actorId);
@@ -1329,8 +1407,8 @@ async function tripAction(raw, ctx, authenticatedUserId = null) {
   fail(400, 'Unknown action.');
 }
 
-async function folderPath(ctx, folderId) {
-  const folders = await folderTree(ctx);
+// A folder's whole path, for matching one typed by hand; what a reader is shown is `readablePath`.
+function folderPath(folders, folderId) {
   const names = []; const seen = new Set(); let currentId = folderId;
   while (currentId) {
     if (seen.has(currentId) || names.length > 64) fail(409, 'Folder hierarchy is cyclic.');
@@ -1345,7 +1423,6 @@ async function folderPath(ctx, folderId) {
 // `[[target]]` or `[[target|label]]`. The editor inserts a note id as the target, so renaming a note never breaks links to it;
 // a title or folder path typed by hand still resolves, as before. A target may end in `#heading`; with nothing before the `#`
 // it points into the note it sits in, so it links no other note.
-const wikilinkPattern = /\[\[([^\]|\n]+)(?:\|([^\]\n]*))?\]\]/g;
 const linkNote = (target) => target.split('#')[0].trim();
 const linkHeading = (target) => (target.includes('#') ? target.slice(target.indexOf('#') + 1).trim() : '');
 const noteIdPattern = new RegExp(`^(?:fieldnotes://note/)?(${UUID})$`, 'i');
@@ -1365,40 +1442,46 @@ function headingsOf(content) {
   for (const line of String(content).split('\n')) {
     if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
     const match = !fenced && /^#{1,6}\s+(.+)$/.exec(line);
-    if (match) found.push(match[1].replace(/\s+#+\s*$/, '').trim());
+    if (match) found.push(match[1].replace(/(?<!\s)\s+#+\s*$/, '').trim());
   }
   return found.slice(0, 50);
 }
 
-// With `embed`, a note the reader may open also brings its text, so `![[note]]` can show it in place. `trip` has been checked.
-async function resolveReference(ctx, userId, reference, trip = null, embed = false) {
-  const raw = text(reference, 300, 'reference').trim();
-  const found = (note) => ({ reference: raw, id: note.id, title: note.title, ...(embed ? { content: note.content } : {}) });
+// What a note's links lead to, up to `referenceBatch` of them behind one access check, in the order asked. Those in `embeds` also
+// bring the text of a note the reader may open, so `![[note]]` can show it in place; once that text fills an answer, the links left
+// go into `rest` for the next one. `trip` has been checked.
+async function resolveReferences(ctx, userId, { refs, embeds = [] }, trip = null) {
+  if (!Array.isArray(refs) || !refs.length || refs.length > referenceBatch || refs.some((ref) => typeof ref !== 'string')
+    || !Array.isArray(embeds)) fail(400, 'Invalid value: {field}.', { field: 'reference' });
+  const wanted = refs.map((ref) => ref.trim()); const shown = new Set(embeds.map((ref) => String(ref).trim()));
+  let find;
   if (trip) {
-    const target = tripTarget((await tripNotes(ctx, trip)).notes, raw);
-    return target ? found(target) : { reference: raw, unavailable: true };
+    const { notes } = await tripNotes(ctx, trip);
+    find = (raw) => tripTarget(notes, raw);
+  } else {
+    const content = shown.size ? ', content' : '';
+    const [rows, access] = await Promise.all([ctx.db.query(`SELECT id, owner_id, title, visibility, folder_id${content}
+      FROM notes WHERE archived = 0 AND (id IN (SELECT value FROM json_each(?)) OR title IN (SELECT value FROM json_each(?)))
+      ORDER BY updated_at DESC, id`, JSON.stringify(wanted.map(noteIdOf).filter(Boolean)),
+    JSON.stringify(wanted.map((raw) => raw.split('/').at(-1)))), listAccessData(ctx, userId)]);
+    const readableRows = rows.filter((row) => {
+      try { return noteAccessFromRows(userId, row, access).canRead; } catch { return false; }
+    });
+    find = (raw) => (noteIdOf(raw) ? readableRows.find((row) => row.id === noteIdOf(raw))
+      : readableRows.find((row) => row.title === raw.split('/').at(-1)
+        && (!raw.includes('/') || [folderPath(access.folders, row.folder_id), row.title].filter(Boolean).join('/') === raw)));
   }
-  const noteId = noteIdOf(raw);
-  if (noteId) {
-    try { return found(await readable(ctx, userId, noteId)); } catch { return { reference: raw, unavailable: true }; }
+  const references = []; let chars = 0;
+  for (const raw of wanted) {
+    if (chars >= ASSET_BATCH_CHARS) break;
+    const note = find(raw); const content = note && shown.has(raw) ? note.content : undefined;
+    references.push(note ? { reference: raw, id: note.id, title: note.title, content } : { reference: raw, unavailable: true });
+    chars += content?.length ?? 0;
   }
-  const title = raw.split('/').at(-1);
-  const [rows, access] = await Promise.all([
-    ctx.db.query('SELECT * FROM notes WHERE archived = 0 AND title = ? ORDER BY updated_at DESC, id', title), listAccessData(ctx, userId),
-  ]);
-  for (const row of rows) {
-    if (!noteAccessFromRows(userId, row, access).canRead) continue;
-    if (raw.includes('/')) {
-      const path = row.folder_id ? await folderPath(ctx, row.folder_id) : '';
-      if (`${path ? `${path}/` : ''}${row.title}` !== raw) continue;
-    }
-    return found(decode(row));
-  }
-  return { reference: raw, unavailable: true };
+  return { references, rest: wanted.slice(references.length) };
 }
 
 // Notes `[[` can point at, best title match first: the reader's own library, or in a trip only the notes shared with it.
-// Image icons stay out of the list; they are large and the picker shows a glyph instead.
 // With `headings`, each also lists its headings, so `[[note#` can offer them.
 async function linkTargets(ctx, userId, { q = '', exclude = null, trip = null, headings = false }) {
   const needle = text(q, 120, 'search').trim().toLocaleLowerCase();
@@ -1408,9 +1491,9 @@ async function linkTargets(ctx, userId, { q = '', exclude = null, trip = null, h
   else {
     const [rows, access] = await Promise.all([ctx.db.query(`SELECT id, owner_id, title, icon, visibility, folder_id
       ${headings ? ', content' : ''} FROM notes WHERE archived = 0 ORDER BY updated_at DESC, id`), listAccessData(ctx, userId)]);
-    candidates = rows.filter((row) => {
+    candidates = rows.flatMap((row) => {
       const rights = noteAccessFromRows(userId, row, access);
-      return row.owner_id === userId || Boolean(rights.directRole) || rights.inheritedRole > 0;
+      return holdsNote(userId, row, rights) ? [{ ...row, path: readablePath(userId, rights.folder, access) }] : [];
     });
   }
   const closeness = (title) => {
@@ -1431,10 +1514,10 @@ async function linkTargets(ctx, userId, { q = '', exclude = null, trip = null, h
       restricted = (item) => gapOpen(linkGap(audience, item, holding.get(item.id)));
     }
   }
-  return { notes: await Promise.all(found.map(async ({ item }) => ({ id: item.id, title: item.title,
-    icon: item.icon && !item.icon.startsWith('data:') ? item.icon : null, restricted: restricted(item),
-    path: !trip && item.folder_id ? await folderPath(ctx, item.folder_id) : '',
-    ...(headings ? { headings: headingsOf(item.content) } : {}) }))) };
+  return { notes: found.map(({ item }) => ({ id: item.id, title: item.title,
+    icon: listIcon(item.icon), restricted: restricted(item),
+    path: item.path ?? '',
+    ...(headings ? { headings: headingsOf(item.content) } : {}) })) };
 }
 
 // Stands in for a link the reader cannot open; the page shows it as its locked label, never the stored title or id.
@@ -1451,7 +1534,7 @@ function backlinkSnippet(line, titleOf) {
     const title = titleOf(note);
     return title === undefined ? lockedLink : `${title}${heading ? ` › ${heading}` : ''}`;
   })
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(linkPattern, (match, label) => (match.startsWith('!') ? '' : label))
     .replace(/^\s*(?:#{1,6}\s+|>\s?|[-*+]\s+\[[ xX]\]\s+|[-*+]\s+|\d+\.\s+)/, '').replace(/[*_~`]/g, '').trim();
   return plain.length > 160 ? `${plain.slice(0, 159)}…` : plain;
 }
@@ -1460,7 +1543,8 @@ function backlinkSnippet(line, titleOf) {
 // (CJK, Thai and Korean text runs words together). Returns offsets into `content`; case does not matter.
 const unspaced = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u;
 const wordChar = /[\p{L}\p{N}]/u;
-const unlinkable = /^(```|~~~)[\s\S]*?^\1.*$|`[^`\n]*`|!?\[\[[^\]\n]*\]\]|!?\[[^\]\n]*\]\([^)\n]*\)|<[^>\n]+>|https?:\/\/\S+/gm;
+const unlinkable = new RegExp([/^(```|~~~)[\s\S]*?^\1.*$/, /`[^`\n]*`/, /!?\[\[(?:(?!\[\[)[^\]\n])*\]\]/,
+  /!?\[[^[\]\n]*\]\((?:(?!\]\()[^)\n])*\)/, /<[^<>\n]+>/, /https?:\/\/\S+/].map((part) => part.source).join('|'), 'gm');
 function mentionsIn(content, title) {
   const needle = title.trim().toLowerCase(); const written = String(content);
   const haystack = written.replace(unlinkable, (match) => ' '.repeat(match.length)).toLowerCase();
@@ -1495,7 +1579,7 @@ async function backlinks(ctx, userId, noteId, trip = null) {
     resolves = async (raw) => {
       if (noteIdOf(raw) === targetId) return true;
       if (noteIdPattern.test(raw) || raw.split('/').at(-1) !== target.title) return false;
-      if (!resolved.has(raw)) resolved.set(raw, (await resolveReference(ctx, userId, raw)).id === targetId);
+      if (!resolved.has(raw)) resolved.set(raw, (await resolveReferences(ctx, userId, { refs: [raw] })).references[0].id === targetId);
       return resolved.get(raw);
     };
   }
@@ -1650,7 +1734,7 @@ async function listNotes(ctx, userId, { search = '', offset = 0, publicOnly = fa
     try { rights = noteAccessFromRows(userId, row, access); } catch { continue; }
     // Each note sits in one library: the public one holds what every member can read, the private one the rest of yours.
     const listed = publicOnly ? rights.publicReadable
-      : !rights.publicReadable && (row.owner_id === userId || Boolean(rights.directRole) || rights.inheritedRole > 0);
+      : !rights.publicReadable && holdsNote(userId, row, rights);
     if (listed) visible.push(search ? { ...note, score: found.score, snippet: found.snippet } : note);
   }
   const collator = new Intl.Collator(locale, { numeric: true, sensitivity: 'base' });
@@ -1770,7 +1854,12 @@ async function tripDeleted(ctx, trip, noteId = null) {
 }
 // Recovering puts a removed note back in its trip folder, or at the top when that folder is gone. A live reference shares the
 // note again, so it follows the rule for sharing one live: the author's own, or a note anyone may read.
-async function tripDeletedAction(ctx, trip, actorId, input) {
+async function noteToShareLive(ctx, reader, noteId) {
+  const [note] = await ctx.db.query('SELECT * FROM notes WHERE id = ?', noteId);
+  const mayShare = note && (note.owner_id === reader || (!note.archived && (await noteAccess(ctx, reader, note)).publicReadable));
+  return mayShare ? note : fail(403, 'Only the author can share this note live again.');
+}
+async function tripDeletedAction(ctx, trip, whoAsks, input) {
   if (input.action === 'deleted' && !input.note_id) {
     await purgeDeleted(ctx);
     return (await tripDeleted(ctx, trip)).map(({ note, ...item }) => ({ ...item, title: note?.title ?? null, icon: note?.icon ?? null }));
@@ -1787,9 +1876,9 @@ async function tripDeletedAction(ctx, trip, actorId, input) {
   if (input.action === 'deleted_delete') { await ctx.db.tx(purgeTripLinks(where, [trip.id, noteId])); return { deleted: true }; }
   if (input.action !== 'deleted_recover') fail(400, 'Unknown action.');
   if (item.mode === 'live') {
-    const [note] = await ctx.db.query('SELECT * FROM notes WHERE id = ?', noteId);
-    const mayShare = note && (note.owner_id === actorId || (!note.archived && (await noteAccess(ctx, actorId, note)).publicReadable));
-    if (!mayShare) fail(403, 'Only the author can share this note live again.');
+    const { note, ...staged } = await checkOrStage(ctx, trip, { ...await whoAsks(), wants: input.action, noteId, stage: input.stage,
+      check: noteToShareLive });
+    if (!note) return staged;
   }
   const [folder] = await ctx.db.query(`SELECT f.id FROM trip_note_folders a
     JOIN trip_folders f ON f.id = a.folder_id AND f.trip_id = a.trip_id WHERE a.trip_id = ? AND a.note_id = ? AND f.archived = 0`,
@@ -1799,7 +1888,7 @@ async function tripDeletedAction(ctx, trip, actorId, input) {
     { sql: 'UPDATE trip_note_links SET removed_at = NULL, removed_by = NULL WHERE trip_id = ? AND note_id = ? AND removed_at IS NOT NULL',
       args: [trip.id, noteId] },
   ]);
-  return tripNote(ctx, trip, noteId, actorId);
+  return tripNote(ctx, trip, noteId);
 }
 const collab = createCollab({ fail, id, editable, noteFields, propertyFields, noteIcon,
   referenceOps: async (ctx, noteId, before, after) => uploads.referenceOps(before, after), beforeWrite: history.beforeWrite,
@@ -1824,7 +1913,8 @@ async function snapshotEditable(ctx, userId, key) {
   return { ...decode(row), id: key };
 }
 // Images a snapshot gains are copied in as they appear, in transactions of their own so a large paste stays within the SDK's cap;
-// copies it stops showing go when an editor next joins, so an undone deletion still finds its image.
+// those of other websites follow when the page shows them (`assets`), so typing is stored without waiting for those sites. Copies it
+// stops showing go when an editor next joins, so an undone deletion still finds its image.
 async function captureNewSnapshotImages(ctx, key, before, after) {
   const sources = imageSources(after);
   if (JSON.stringify(sources) === JSON.stringify(imageSources(before))) return [];
@@ -1832,8 +1922,9 @@ async function captureNewSnapshotImages(ctx, key, before, after) {
   const { tripId, noteId } = snapshotParts(key);
   const stored = await ctx.db.query('SELECT source, size FROM snapshot_assets WHERE trip_id = ? AND note_id = ?', tripId, noteId);
   const known = new Set(stored.map((row) => row.source));
-  const kept = stored.filter((row) => sources.includes(row.source)).reduce((total, row) => total + row.size, 0);
-  const added = await captureSnapshotAssets(ctx, sources.filter((source) => !known.has(source)), kept, tripId);
+  const keptBytes = stored.filter((row) => sources.includes(row.source)).reduce((total, row) => total + row.size, 0);
+  const added = await captureSnapshotAssets(ctx, sources.filter((source) => !known.has(source) && !isExternal(source)),
+    { keptBytes, tripId });
   await inBatches(ctx, copyOps(tripId, noteId, added));
   return [];
 }
@@ -1904,9 +1995,7 @@ async function handle(action, req, ctx) {
   if (action === 'trips') return ctx.trips.listMine();
   if (action === 'folders') return listFolders(ctx, userId);
   if (action === 'folder') return folderAction({ ...body, ...query }, ctx, userId);
-  if (action === 'reference') {
-    return resolveReference(ctx, userId, query.ref, query.trip_id ? await checkTrip(ctx, query.trip_id) : null, query.embed === '1');
-  }
+  if (action === 'references') return resolveReferences(ctx, userId, body);
   if (action === 'link_targets') return linkTargets(ctx, userId, { q: query.q, exclude: query.exclude, headings: query.headings === '1' });
   if (action === 'backlinks') return backlinks(ctx, userId, query.note_id);
   if (action === 'link_access') {
@@ -1921,11 +2010,12 @@ async function handle(action, req, ctx) {
   if (action === 'restore') return restoreVersion(ctx, userId, body);
   if (action === 'asset') return asset(ctx, userId, query);
   if (action === 'assets') return assets(ctx, userId, body);
+  if (action === 'previews') return linkPreviews(ctx, userId, body);
   if (action === 'upload') return uploads.upload(ctx, userId, body);
   if (action === 'collaborators') return collaborators(ctx, userId, query.note_id);
   if (action === 'collaborator') return collaboratorAction(body, ctx, userId);
   if (action === 'trip') {
-    if (body.action === 'begin_note') fail(400, 'Trip note intents must come from the companion plugin.');
+    if (['begin_note', 'begin_library'].includes(body.action)) fail(400, 'Trip note intents must come from the companion plugin.');
     return tripAction({ ...body, ...query }, ctx, userId);
   }
   if (action === 'collab') return collab.action(body, ctx, userId);
@@ -1975,16 +2065,24 @@ async function handle(action, req, ctx) {
       const visibility = leaves ? 'private' : body.visibility || current.visibility;
       if (opens) await ctx.db.tx(await libraryWrites(ctx, userId, { parentId: folderId }, visibility));
       // Omitted tags or properties keep their stored value, so older callers never wipe them.
-      return replaceNote(ctx, userId, current, body.version, { title, content, tags, properties, icon, visibility, folderId });
+      // A new note sent again never saw what was changed since it was made, so that is kept as a version.
+      return replaceNote(ctx, userId, current, body.version, { title, content, tags, properties, icon, visibility, folderId },
+        { force: Boolean(body.new_id) });
     }
-    const noteId = randomUUID();
+    const { noteId, made } = await draftNote(ctx, userId, body);
+    if (made) return handle(action, { ...req, body: { ...body, id: noteId, version: made.version } }, ctx);
     const visibility = body.visibility || 'private';
     const folderId = body.folder_id || null;
     if (folderId) await folderForWrite(ctx, userId, folderId);
     if (visibility === 'public' && folderId) await ctx.db.tx(await libraryWrites(ctx, userId, { parentId: folderId }, visibility));
-    await ctx.db.exec(`INSERT INTO notes (id, owner_id, title, content, tags, properties, icon, visibility, folder_id, created_at,
-      updated_at, burst_at, edited_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, json_array(?))`,
+    try {
+      await ctx.db.exec(`INSERT INTO notes (id, owner_id, title, content, tags, properties, icon, visibility, folder_id, created_at,
+        updated_at, burst_at, edited_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, json_array(?))`,
       noteId, userId, title, content, tags ?? '[]', properties ?? '[]', icon ?? null, visibility, folderId, now, now, now, userId);
+    } catch (error) {
+      if (await madeMeanwhile(ctx, userId, body)) return handle(action, req, ctx);
+      throw error;
+    }
     await uploads.track(ctx, '', content);
     return owned(ctx, userId, noteId);
   }
@@ -2006,11 +2104,13 @@ async function handle(action, req, ctx) {
     return { archived: true };
   }
   if (action === 'link') return createTripLink(ctx, userId, body);
+  if (action === 'trip_library') return tripLibrary(ctx, userId, query);
+  if (action === 'trip_add') return tripAdd(ctx, userId, body);
   fail(404, 'Unknown route.');
 }
 
 async function deleteUserData(ctx, userId) {
-  await ctx.db.tx([
+  await previews.forget(ctx, () => ctx.db.tx([
     { sql: 'DELETE FROM trip_note_intents WHERE owner_id = ?', args: [userId] },
     { sql: 'DELETE FROM asset_uploads WHERE owner_id = ?', args: [userId] },
     { sql: 'DELETE FROM request_parts WHERE owner_id = ?', args: [userId] },
@@ -2047,7 +2147,7 @@ async function deleteUserData(ctx, userId) {
     { sql: 'DELETE FROM folders WHERE owner_id = ?', args: [userId] },
     { sql: 'DELETE FROM notes WHERE owner_id = ?', args: [userId] },
     FOLDERS_CHANGED,
-  ]);
+  ]));
 }
 
 async function exportUserData(ctx, userId) {
@@ -2076,19 +2176,24 @@ async function exportUserData(ctx, userId) {
 
 const json = (status, value) => ({ status, headers: { 'content-type': 'application/json' }, body: JSON.stringify(value) });
 
+// What a failure tells the page: null for a crash. Every failure is logged.
+function problemOf(error) {
+  console.error('[Fieldnotes] request failed:', error instanceof Error ? error.stack : String(error));
+  return error instanceof Problem ? error
+    : /RESOURCE_FORBIDDEN|PERMISSION_DENIED/.test(error?.message) ? new Problem(403, 'You do not have permission to do this.')
+      // TREK caps how often a plugin may call it; the same request succeeds once the budget refills.
+      : /rate limit exceeded/i.test(error?.message) ? new Problem(503, 'Fieldnotes is busy. Try again in a moment.')
+        : error?.status >= 400 && error.status < 500 ? new Problem(error.status, String(error.message)) : null;
+}
+const envelope = (problem) => ({ error: problem.message, status: problem.status, template: problem.template, params: problem.params });
+
 // TREK's frame bridge hands the page only "Request failed with status code N", never the body, so an expected failure
 // travels as a 200 envelope that the client turns back into a translated error. Crashes stay real 500s.
 async function respond(fn) {
   try { return json(200, await fn()); }
   catch (error) {
-    console.error('[Fieldnotes] request failed:', error instanceof Error ? error.stack : String(error));
-    const problem = error instanceof Problem ? error
-      : /RESOURCE_FORBIDDEN|PERMISSION_DENIED/.test(error?.message) ? new Problem(403, 'You do not have permission to do this.')
-        // TREK caps how often a plugin may call it; the same request succeeds once the budget refills.
-        : /rate limit exceeded/i.test(error?.message) ? new Problem(503, 'Fieldnotes is busy. Try again in a moment.')
-        : error?.status >= 400 && error.status < 500 ? new Problem(error.status, String(error.message)) : null;
-    if (!problem) return json(500, { error: 'Request failed. Try again or check the plugin logs.' });
-    return json(200, { error: problem.message, status: problem.status, template: problem.template, params: problem.params });
+    const problem = problemOf(error);
+    return problem ? json(200, envelope(problem)) : json(500, { error: 'Request failed. Try again or check the plugin logs.' });
   }
 }
 

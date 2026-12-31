@@ -4,7 +4,8 @@ import { keymap } from '@codemirror/view';
 import { yCollab, yUndoManagerKeymap } from 'y-codemirror.next';
 import type { Extension } from '@codemirror/state';
 import type { Property } from './properties';
-import { RequestError, decodeBase64, encodeBase64, type Invoke } from './api';
+import { undoBreak } from './live-editor';
+import { PAUSES, RequestError, decodeBase64, encodeBase64, isBusy, whenIdle, type Invoke } from './api';
 
 
 // Polling cadence: fast while someone else is in the note, slow when alone, quick flush after local edits.
@@ -17,7 +18,7 @@ const MIN_GAP_MS = 1000;
 const MAX_BACKOFF_MS = 15000;
 
 export type Peer = { client_id: number; user_id: number; name: string; color: string };
-export type CollabStatus = 'connecting' | 'synced' | 'saving' | 'offline' | 'failed';
+export type CollabStatus = 'connecting' | 'synced' | 'saving' | 'offline' | 'busy' | 'failed';
 type SyncResult = { seq: number; state?: string; updates: string[]; presence: (Peer & { cursor: unknown })[] };
 type JoinResult = SyncResult & { me: { name: string; color: string } };
 
@@ -28,20 +29,28 @@ export class CollabSession {
   readonly properties = this.doc.getMap<Property & { position: number }>('properties');
   readonly meta = this.doc.getMap<string>('meta');
   readonly awareness = new Awareness(this.doc);
+  // One for the session: the editor asks for its extensions on every render.
+  private readonly undoManager = new Y.UndoManager(this.content);
   status: CollabStatus = 'connecting';
   private seq = -1;
   // Who else is in the note, which sets how often to sync; their cursors are drawn from Awareness.
   private peers = 0;
   private pending: Uint8Array[] = [];
   private timer = 0;
+  private joining: Promise<void> = Promise.resolve();
   private inFlight: Promise<void> | null = null;
   private failures = 0;
+  private problem: unknown = null;
   private lastSync = 0;
   private stopped = false;
   private closed = false;
   private touched = false;
   // Background tabs get their timers throttled; catch up the moment the tab is visible again.
-  private readonly onVisible = () => { if (document.visibilityState === 'visible' && !this.stopped) void this.sync(); };
+  private readonly onVisible = () => {
+    if (document.visibilityState !== 'visible') void this.flush(); else if (!this.stopped) void this.sync();
+  };
+  // TREK's own navigation takes the page away without a word, so what was typed goes out as the pointer or the focus leaves.
+  private readonly onAway = () => void this.flush();
 
   constructor(private readonly noteId: string, private readonly invoke: Invoke, private readonly onChange: (session: CollabSession) => void,
     private readonly onFailure: (message: string) => void) {
@@ -85,12 +94,17 @@ export class CollabSession {
     this.peers = presence.length;
   }
 
-  async start() {
-    const joined = await this.post<JoinResult>('join', {});
+  start() { return this.joining = this.join(); }
+
+  private async join() {
+    // Editing often starts while the note is still loading, which can use up what TREK lets the plugin ask at once.
+    const joined = await whenIdle(() => this.post<JoinResult>('join', {}));
+    if (this.closed) return;
     this.apply(joined);
     this.awareness.setLocalStateField('user', { name: joined.me.name, color: joined.me.color, colorLight: `${joined.me.color}33` });
     this.setStatus('synced');
     document.addEventListener('visibilitychange', this.onVisible);
+    window.addEventListener('blur', this.onAway); document.documentElement.addEventListener('mouseleave', this.onAway);
     this.schedule(this.peers ? WITH_OTHERS_MS : ALONE_MS);
   }
 
@@ -114,7 +128,7 @@ export class CollabSession {
     try {
       const result = await this.post<SyncResult>('sync', { since: this.seq, updates,
         cursor: this.awareness.getLocalState()?.cursor ?? null });
-      this.failures = 0; this.apply(result);
+      this.failures = 0; this.problem = null; this.apply(result);
       this.setStatus(this.pending.length ? 'saving' : 'synced');
     } catch (error) {
       // A request error carries its HTTP status. A 4xx (invalid content, lost access, out of sync) is final;
@@ -122,10 +136,12 @@ export class CollabSession {
       const code = error instanceof RequestError ? error.code : 0;
       const message = error instanceof Error ? error.message : String(error);
       if (code >= 400 && code < 500 && code !== 408 && code !== 429) {
-        this.stopped = true; this.setStatus('failed'); this.onFailure(message);
+        // What was refused still counts as unsaved, so leaving asks about it.
+        this.pending.unshift(...batch); this.stopped = true; this.setStatus('failed'); this.onFailure(message);
         return;
       }
-      this.pending.unshift(...batch); this.failures += 1; this.setStatus('offline');
+      this.pending.unshift(...batch); this.failures += 1; this.problem = error;
+      this.setStatus(isBusy(error) ? 'busy' : 'offline');
       this.schedule(Math.min(MAX_BACKOFF_MS, 1000 * 2 ** this.failures));
       return;
     }
@@ -137,17 +153,37 @@ export class CollabSession {
   get edited() { return this.touched; }
 
   editorExtensions(): Extension[] {
-    return [yCollab(this.content, this.awareness), keymap.of(yUndoManagerKeymap)];
+    const { undoManager } = this;
+    return [yCollab(this.content, this.awareness, { undoManager }), undoBreak.of(() => undoManager.stopCapturing()),
+      keymap.of(yUndoManagerKeymap)];
   }
 
+  // Sends what was typed so far, and says whether all of it arrived; the session goes on, for a page that then stays. For someone
+  // leaving, `pauses` waits out a busy spell before saying it did not.
+  async flush(pauses: number[] = []) {
+    await whenIdle(async () => {
+      while (this.unsaved && !this.stopped) {
+        await this.sync();
+        if (this.problem) throw this.problem;
+      }
+    }, pauses).catch(() => {});
+    return !this.unsaved;
+  }
+
+  // Tells the others at once, rather than when the server stops hearing from this session; on a page that then stays, the next sync
+  // brings it back.
+  leave() { return this.post('leave', {}).catch(() => {}); }
+
   // Flushes local edits before leaving so closing the editor never drops the last keystrokes.
+  // A join still on its way is waited for, as it would otherwise arrive after the leave and show the others someone who is gone.
   // `stopped` only halts syncing (also set after a fatal error); `closed` guarantees teardown runs exactly once.
   async stop() {
     if (this.closed) return;
     this.closed = true;
-    try { if (!this.stopped && (this.pending.length || this.inFlight)) await this.sync(); } finally {
+    try { await this.joining.catch(() => {}); await this.flush(PAUSES); } finally {
       this.stopped = true; window.clearTimeout(this.timer); document.removeEventListener('visibilitychange', this.onVisible);
-      await this.post('leave', {}).catch(() => {});
+      window.removeEventListener('blur', this.onAway); document.documentElement.removeEventListener('mouseleave', this.onAway);
+      await this.leave();
       this.awareness.destroy(); this.doc.destroy();
     }
   }

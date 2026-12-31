@@ -2,15 +2,17 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <!-- TREK opens the hosts in the manifest to this page too. Only the server reads other websites, so the page gives that up. -->
+  <meta http-equiv="Content-Security-Policy" content="connect-src 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Fieldnotes</title>
   <!-- trek:ui -->
   <!-- The kit says ready only on DOMContentLoaded, after app.js runs; ask now so a dark TREK never sees a white first frame. -->
   <script>trek.ready();</script>
-  <link rel="stylesheet" href="./app.css">
+  <link rel="stylesheet" href="./app.css?v=7f49b5904d">
 </head>
 <body>
   <div id="root"></div>
-  <script src="./app.js" defer></script>
+  <script src="./app.js?v=7f49b5904d" defer></script>
 </body>
 </html>

@@ -4,13 +4,13 @@ import { hangFrom, isPhone } from './media';
 import { sheetDrag } from './sheet';
 
 
-// A snapshot shows its trip's places, bookings, days and stays: `[[trek:place/12|Name]]` in running text is a small tag that
+// A snapshot shows its trip's places, bookings, days, stays and files: `[[trek:place/12|Name]]` in running text is a small tag that
 // opens a card, and `![[trek:place/12|Name]]` alone on a line is the card itself. Cards keep to what a reader of the note needs
 // at a glance (when, where, which train), not everything TREK holds. The label is the name when the item was inserted, so the
 // text reads on its own, copies as plain words and still names an item the trip has since removed. Cards are read fresh each
 // time a note opens, because plans change; the server sends only what a card shows.
 export const TREK_PREFIX = 'trek:';
-export type TrekKind = 'place' | 'booking' | 'day' | 'stay';
+export type TrekKind = 'place' | 'booking' | 'day' | 'stay' | 'file';
 type DayRef = { number: number | null; date: string | null } | null;
 type Endpoint = { name: string; code: string | null; time: string | null; date: string | null; zone: string | null } | null;
 type Category = { name: string; icon: string | null; color: string | null } | null;
@@ -23,7 +23,8 @@ export type TrekObject = Base & (
     map: string | null }
   | { kind: 'day'; number: number | null; date: string | null; stops: Stop[]; more: number; stay: string | null }
   | { kind: 'stay'; address: string | null; check_in: string | null; check_out: string | null; from: DayRef; to: DayRef;
-    map: string | null });
+    map: string | null }
+  | { kind: 'file'; type: string; size: number });
 
 let t: Translate = (en, _zh, vars) => en.replace(/\{(\w+)\}/g, (match, name) => String(vars?.[name] ?? match));
 let locale: string | undefined;
@@ -33,12 +34,12 @@ export function setTrekText(translate: Translate, language: string | undefined, 
   t = translate; locale = language; open = follow;
 }
 
-const REF = /^trek:(place|booking|day|stay)\/(\d{1,12})$/;
+const REF = /^trek:(place|booking|day|stay|file)\/(\d{1,12})$/;
 export const isTrekTarget = (target: string) => REF.test(target.trim());
 export const trekRef = (target: string) => target.trim().slice(TREK_PREFIX.length);
 const kindOf = (ref: string) => ref.split('/')[0] as TrekKind;
 // A trip item, linked or embedded: its target, then the label it was inserted with.
-export const TREK_LINK = /!?\[\[(trek:[^\]|\n]+)(?:\|([^\]\n]*))?\]\]/g;
+export const TREK_LINK = /!?\[\[(trek:(?:(?!\[\[)[^\]|\n])+)(?:\|((?:(?!\[\[)[^\]\n])*))?\]\]/g;
 export function trekSourcesInMarkdown(source: string) {
   return [...new Set([...source.matchAll(TREK_LINK)].map((match) => match[1].trim()).filter(isTrekTarget).map(trekRef))];
 }
@@ -60,8 +61,17 @@ function bookingType(type: string) {
   }
 }
 function kindLabel(kind: TrekKind) {
-  return { place: t('Place', '地点'), booking: t('Booking', '预订'), day: t('Day', '日程'), stay: t('Stay', '住宿') }[kind];
+  return { place: t('Place', '地点'), booking: t('Booking', '预订'), day: t('Day', '日程'), stay: t('Stay', '住宿'),
+    file: t('File', '文件') }[kind];
 }
+// A file as its card tells it apart: what it is, by its type, and how large.
+const FILE_KINDS = ['image', 'video', 'pdf'] as const;
+const fileKind = (type: string) => FILE_KINDS.find((kind) => type.startsWith(`${kind}/`) || type === `application/${kind}`) ?? 'file';
+const fileFacts = ({ type, size }: { type: string; size: number }) => {
+  const [value, unit] = size < 1024 * 1024 ? [Math.ceil(size / 1024), 'KB'] : [Math.round(size / 1024 / 102.4) / 10, 'MB'];
+  return joined([{ image: t('Image', '图片'), video: t('Video', '视频'), pdf: 'PDF', file: kindLabel('file') }[fileKind(type)],
+    `${value} ${unit}`]);
+};
 const BOOKING_GLYPHS: Record<string, string> = { flight: '✈️', train: '🚆', bus: '🚌', car: '🚗', taxi: '🚕', bicycle: '🚲',
   cruise: '🛳️', ferry: '⛴️', cable_car: '🚡', transit: '🚇', transport_other: '🚐', restaurant: '🍽️', event: '🎟️', tour: '🧭',
   activity: '🧭', parking: '🅿️' };
@@ -127,6 +137,7 @@ export function cardLines(card: TrekObject): { name: string; facts: string; deta
     case 'stay':
       return { name: card.name, facts: joined([kindLabel('stay'), range(shortDate(card.from?.date) || dayName(card.from),
         shortDate(card.to?.date) || dayName(card.to))]), detail: card.address || '' };
+    case 'file': return { name: card.name, facts: joined([t('File in this trip', '旅行文件'), fileFacts(card)]), detail: '' };
   }
 }
 
@@ -135,7 +146,7 @@ export const escapeHtml = (value: string) => value.replace(/[&<>"']/g, (char) =>
 const span = (className: string, text: string | null | undefined) =>
   (text ? `<span class="${className}"><bdi>${escapeHtml(text)}</bdi></span>` : '');
 // Line icons on the 24px grid the rest of Fieldnotes draws with.
-export const TREK_ICONS: Record<TrekKind | 'flight' | 'train' | 'map', string> = {
+export const TREK_ICONS: Record<TrekKind | 'flight' | 'train' | 'map' | typeof FILE_KINDS[number], string> = {
   place: 'M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z M12 7.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5',
   booking: 'M4 7.5h16v3a1.8 1.8 0 0 0 0 3.6v3H4v-3a1.8 1.8 0 0 0 0-3.6z M14.5 7.5v10',
   day: 'M5 6h14v14H5z M5 10h14 M9 4v4 M15 4v4 M8.5 13.5h3',
@@ -144,14 +155,17 @@ export const TREK_ICONS: Record<TrekKind | 'flight' | 'train' | 'map', string> =
   train: 'M7 4.5h10a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2z M5 11h14 M8.5 14.5h.01 M15.5 14.5h.01'
     + ' M8 17.5 6 20.5 M16 17.5l2 3',
   map: 'M9 5 3.5 7v12L9 17l6 2 5.5-2V5L15 7z M9 5v12 M15 7v12',
+  file: 'M7 3.5h7.5L18 7v13.5H7z M14.5 3.5V7H18',
+  pdf: 'M7 3.5h7.5L18 7v13.5H7z M14.5 3.5V7H18 M10.5 17.5v-6h2a1.8 1.8 0 0 1 0 3.6h-2',
+  image: 'M4.5 5.5h15v13h-15z M4.5 15.5l4-3.5 3.5 3 2.5-2 5 4 M9 10a1.4 1.4 0 1 0 0-.01', video: 'M3.5 6h17v12h-17z M10.3 9.4v5.2l4.4-2.6z',
 };
-const iconSvg = (name: keyof typeof TREK_ICONS, className = 'fn-trek-svg') =>
+export const iconSvg = (name: keyof typeof TREK_ICONS, className = 'fn-trek-svg') =>
   `<svg class="${className}" viewBox="0 0 24 24" aria-hidden="true"><path d="${TREK_ICONS[name]}"/></svg>`;
 // A place's own category emoji, else the line icon for what the item is.
 function glyph(card: TrekObject) {
   if (card.kind === 'place' && card.category?.icon) return `<span class="fn-trek-glyph">${escapeHtml(card.category.icon)}</span>`;
   if (card.kind === 'booking' && (card.type === 'flight' || card.type === 'train')) return iconSvg(card.type);
-  return iconSvg(card.kind);
+  return iconSvg(card.kind === 'file' ? fileKind(card.type) : card.kind);
 }
 // A calendar leaf: the month above the day of the month, for items that happen on a date.
 function leaf(date: string | null | undefined, fallback: string) {
@@ -161,7 +175,8 @@ function leaf(date: string | null | undefined, fallback: string) {
 }
 const status = (card: TrekObject) => (card.kind === 'booking' && card.status === 'pending'
   ? `<span class="fn-trek-status">${escapeHtml(t('Not confirmed', '待确认'))}</span>` : '');
-const head = (tile: string, name: string, facts: string, aside = '') => '<span class="fn-trek-head">'
+// The top of every card, a web link's included: a tile, a name and one line of facts. `tile` is markup, the rest is text.
+export const cardHead = (tile: string, name: string, facts: string, aside = '') => '<span class="fn-trek-head">'
   + `<span class="fn-trek-tile">${tile}</span>`
   + `<span class="fn-trek-text">${span('fn-trek-name', name)}${span('fn-trek-facts', facts)}</span>`
   + `${aside}</span>`;
@@ -171,7 +186,7 @@ const head = (tile: string, name: string, facts: string, aside = '') => '<span c
 function body(card: TrekObject) {
   switch (card.kind) {
     case 'place':
-      return head(glyph(card), card.name, joined([card.category?.name, dayNumber(card.day), longDate(card.day?.date), card.time]));
+      return cardHead(glyph(card), card.name, joined([card.category?.name, dayNumber(card.day), longDate(card.day?.date), card.time]));
     case 'booking': {
       const date = card.start || card.from?.date || card.day?.date;
       if (card.from && card.to) {
@@ -179,19 +194,20 @@ function body(card: TrekObject) {
           `<span class="fn-trek-end fn-trek-end--${side}">${span('fn-trek-clock', point.time || fallback)}`
           + `${span('fn-trek-code', point.code || point.name)}${point.code ? span('fn-trek-where', point.name) : ''}</span>`;
         const leg = duration(card.from, card.to);
-        return head(glyph(card), card.name, joined([bookingType(card.type), card.number, card.carrier, longDate(date)]), status(card))
+        return cardHead(glyph(card), card.name, joined([bookingType(card.type), card.number, card.carrier, longDate(date)]), status(card))
           + `<span class="fn-trek-route">${end(card.from, 'from', timeOf(card.start))}`
           + `<span class="fn-trek-leg">${span('fn-trek-duration', leg)}</span>${end(card.to, 'to', timeOf(card.end))}</span>`
           + (card.seat ? `<span class="fn-trek-foot">${escapeHtml(t('Seat {seat}', '座位 {seat}', { seat: card.seat }))}</span>` : '');
       }
-      return head(leaf(date, glyph(card)), card.name,
+      return cardHead(leaf(date, glyph(card)), card.name,
         joined([range(timeOf(card.start), timeOf(card.end)), bookingType(card.type), card.number]), status(card))
         + span('fn-trek-foot', card.location);
     }
+    case 'file': return cardHead(glyph(card), card.name, fileFacts(card));
     case 'stay': {
       const end = (label: string, day: DayRef, time: string | null) => `<span class="fn-trek-stay-end">${span('fn-trek-label', label)}`
         + `${span('fn-trek-clock', time)}${span(time ? 'fn-trek-where' : 'fn-trek-when', longDate(day?.date) || dayNumber(day))}</span>`;
-      return head(glyph(card), card.name, kindLabel('stay'))
+      return cardHead(glyph(card), card.name, kindLabel('stay'))
         + `<span class="fn-trek-stay">${end(t('Check-in', '入住'), card.from, card.check_in)}`
         + `<span class="fn-trek-leg">${span('fn-trek-duration', nights(card.from, card.to))}</span>`
         + `${end(t('Check-out', '退房'), card.to, card.check_out)}</span>`;
@@ -203,7 +219,7 @@ function body(card: TrekObject) {
         + `${span('fn-trek-stop-name', stop.name)}</li>`).join('');
       const more = hidden ? `<li class="fn-trek-stop fn-trek-stop--more">${escapeHtml(t('{count} more stops', '还有 {count} 个地方',
         { count: hidden }))}</li>` : '';
-      return head(leaf(card.date, glyph(card)), card.name || dayNumber(card) || kindLabel('day'),
+      return cardHead(leaf(card.date, glyph(card)), card.name || dayNumber(card) || kindLabel('day'),
         joined([card.name && dayNumber(card), longDate(card.date)]))
         + (rows || more ? `<ol class="fn-trek-stops">${rows}${more}</ol>` : '')
         + (card.stay ? `<span class="fn-trek-foot fn-trek-night">${iconSvg('stay', 'fn-trek-svg fn-trek-svg--small')}`
@@ -219,7 +235,7 @@ export function trekCardHtml(ref: string, label: string | undefined, card: TrekO
   if (!card) {
     const note = card === null ? t('Removed from this trip', '已从这次旅行中移除') : kindLabel(kind);
     return `<div class="fn-trek ${card === null ? 'fn-trek--missing' : 'fn-trek--pending'}" data-kind="${kind}">`
-      + `<span class="fn-trek-main">${head(iconSvg(kind), stored, note)}</span></div>`;
+      + `<span class="fn-trek-main">${cardHead(iconSvg(kind), stored, note)}</span></div>`;
   }
   const tint = card.kind === 'place' && card.category?.color ? ` style="--trek-tint: ${card.category.color}"` : '';
   const map = 'map' in card && card.map ? `<a class="fn-trek-map" href="${escapeHtml(card.map)}" aria-label="${escapeHtml(t('Open in Maps',
@@ -247,7 +263,7 @@ export function trekChipHtml(ref: string, label: string | undefined, card: TrekO
 // The TREK page a card opens, from `fieldnotes://trek/trips/…`; anything else is not a card's link.
 export function trekPath(href: string) {
   const path = href.startsWith('fieldnotes://trek/') ? href.slice('fieldnotes://trek'.length) : '';
-  return /^\/trips\/\d+\?tab=plan&(place|booking|day)=\d+$/.test(path) ? path : null;
+  return /^\/trips\/\d+(?:\?tab=plan&(?:place|booking|day)=\d+|\/files)$/.test(path) ? path : null;
 }
 
 // A tag opens its card in a popover: on hover with a mouse, on a tap or Enter anywhere. A hover card closes once the pointer has

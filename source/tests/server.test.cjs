@@ -6,14 +6,23 @@ const { DatabaseSync } = require('node:sqlite');
 const dns = require('node:dns/promises');
 const https = require('node:https');
 const { EventEmitter } = require('node:events');
+const fs = require('node:fs');
+const path = require('node:path');
 const { Readable } = require('node:stream');
+const { createHash } = require('node:crypto');
 const Y = require('yjs');
 const { createMockHost } = require('trek-plugin-sdk');
 const main = require('../server/index.js');
 const companion = require('../server/trip.js');
 const manifest = require('../fieldnotes.json');
 const tripManifest = require('../fieldnotes-trip.json');
-const { bodyPartChars, maxContentBytes, maxContentChars } = require('../shared/limits.json');
+const { allowance } = require('../server/fetch.cjs');
+const { previewKey, siteOf, styledLinks } = require('../shared/links.cjs');
+const { assetBatch, bodyPartChars, maxContentBytes, maxContentChars } = require('../shared/limits.json');
+// The hosts TREK takes, in a manifest and from an admin: EGRESS_HOST_RE in its protocol/manifest-rules.ts.
+const TREK_HOST = /^(\*\.[a-z0-9-]+(\.[a-z0-9-]+)+|[a-z0-9-]+(\.[a-z0-9-]+)*)$/i;
+// A Xiaohongshu note as its app shares it.
+const SHARED = 'https://www.xiaohongshu.com/explore/6500000000000000000000b2?app_platform=ios&xsec_token=CBmade_up-1=&author_share=1';
 
 // Expected failures arrive as a 200 envelope (see respond in service.cjs); tests read the status it carries.
 function outcome(result) {
@@ -27,15 +36,15 @@ async function setup(t) {
   t.after(() => db.close());
   const metadata = new Map();
   const trips = {
-    10: { members: [1, 2], data: { id: 10, user_id: 1, title: 'Japan' }, days: [{ id: 101, trip_id: 10 }],
+    10: { members: [1, 2], data: { id: 10, user_id: 1, title: 'Tokyo' }, days: [{ id: 101, trip_id: 10 }],
       files: [{ id: 5, name: 'station.png', mimetype: 'image/png', content_base64: Buffer.from('png').toString('base64') },
         { id: 6, original_name: 'Shinkansen ticket.pdf', mime_type: 'application/pdf', mimetype: 'application/pdf', file_size: 30,
           content_base64: Buffer.from('%PDF-1.4\n% ticket\n%%EOF\n').toString('base64') }] },
-    20: { members: [1], data: { id: 20, user_id: 1, title: 'Korea' }, days: [{ id: 201, trip_id: 20 }] },
-    30: { members: [1, 3], data: { id: 30, user_id: 1, title: 'Taiwan' }, days: [{ id: 301, trip_id: 30 }] },
+    20: { members: [1], data: { id: 20, user_id: 1, title: 'Seoul' }, days: [{ id: 201, trip_id: 20 }] },
+    30: { members: [1, 3], data: { id: 30, user_id: 1, title: 'Taipei' }, days: [{ id: 301, trip_id: 30 }] },
   };
   function host(userId, extra = {}) {
-    const users = { 1: { id: 1, display_name: 'Tangerine' }, 2: { id: 2, username: 'sherwin' }, 3: { id: 3, username: 'matro' } };
+    const users = { 1: { id: 1, display_name: 'Avery' }, 2: { id: 2, username: 'robin' }, 3: { id: 3, username: 'casey' } };
     const h = createMockHost({ grants: manifest.permissions, actingUserId: userId, trips, users, ...extra });
     const base = h.ctx.db;
     // `calls` counts what the host would bill against the plugin's call budget; `busy` fails the next call as the host does then.
@@ -65,6 +74,9 @@ async function setup(t) {
       migrate(name, query) { return base.migrate(name, query).then((result) => { db.exec(query); return result; }); },
     };
     h.ctx.db = sql; h.userlessCtx.db = sql;
+    // TREK marks the acting user's own trips; the SDK's mock leaves that out.
+    const { listMine } = h.ctx.trips;
+    h.ctx.trips.listMine = async () => (await listMine()).map((trip) => ({ ...trip, is_owner: trip.user_id === userId ? 1 : 0 }));
     const original = h.ctx.meta;
     h.ctx.meta = {
       async get(type, n, key) { await original.get(type, n, key); return metadata.get(`${n}:${key}`); },
@@ -123,6 +135,9 @@ const shareNote = (h, noteId, changes) => h.request('POST', '/collaborator', { a
 const link = (owner, note, trip = 10, mode = 'live', day = null) => owner.request('POST', '/link',
   { note_id: note.id, trip_id: trip, mode, day_id: day });
 const readTrip = async (h, trip = 10) => h.request('POST', '/trip', { action: 'list', trip_id: trip });
+// Where one link leads, asked as the page asks for all of a note's at once.
+const resolve = async (h, ref, embed = false) => (await h.request('POST', '/references', { refs: [ref], embeds: embed ? [ref] : [] }))
+  .data.references[0];
 const unlink = (h, noteId, trip = 10) => h.request('POST', '/trip', { action: 'unlink', trip_id: trip, note_id: noteId });
 // A trip's Recently deleted, through the actions its page sends.
 const deleted = (h, trip = 10, extra = {}) => h.request('POST', '/trip', { action: 'deleted', trip_id: trip, ...extra });
@@ -137,6 +152,39 @@ test('entrypoint creates schema and authenticated route persists a private note'
   assert.equal((await host(2).request('GET', '/notes')).data.notes.length, 0);
   assert.equal((await host(2).request('GET', '/note', {}, { id: note.id })).status, 404);
   assert.equal((await host(undefined).request('GET', '/notes')).status, 401);
+});
+
+test('a new note sent again is saved over, for its owner alone', async (t) => {
+  const { owner, host, db } = await setup(t);
+  const folder = (await owner.request('POST', '/trip', { action: 'folder_create', trip_id: 10, name: 'Transport' })).data;
+  for (const [route, new_id, extra] of [['/save', '11111111-1111-4111-8111-111111111111', {}],
+    ['/trip-note', '22222222-2222-4222-8222-222222222222', { trip_id: 10, trip_folder_id: folder.id }]]) {
+    const send = (h, content) => h.request('POST', route, { new_id, title: 'Trains', content, ...extra });
+    const before = count(db, 'notes'); assert.equal((await send(owner, 'first')).data.id, new_id);
+    const again = await send(owner, 'first, then more');
+    assert.deepEqual([again.data.id, again.data.content], [new_id, 'first, then more']);
+    assert.equal((await send(host(2), 'someone else’s')).status, 400);
+    assert.equal((await owner.request('GET', '/note', {}, { id: new_id })).data.content, 'first, then more');
+    assert.equal(count(db, 'notes'), before + 1);
+    // What an editor changed in between stays in the history, which tells versions apart by the millisecond.
+    const tick = () => new Promise((resolve) => setTimeout(resolve, 3));
+    await shareNote(owner, new_id, [{ user_id: 2, role: 'editor' }]);
+    await tick();
+    await host(2).request('POST', '/save', { id: new_id, version: again.data.version, title: 'Trains', content: 'edited since' });
+    await tick(); assert.equal((await send(owner, 'sent late')).data.content, 'sent late');
+    assert.equal(count(db, 'note_versions', "note_id = ? AND content = 'edited since'", new_id), 1);
+    const twice = new_id.replaceAll(new_id[0], '3').replace(/^3/, new_id[0]);
+    const both = await Promise.all(['one', 'one, two'].map((content) => owner.request('POST', route,
+      { new_id: twice, title: 'Trains', content, ...extra })));
+    assert.deepEqual(both.map(({ status, data }) => [status, data.id]), [[200, twice], [200, twice]], route);
+    assert.equal((await owner.request('GET', '/note', {}, { id: twice })).data.content, 'one, two');
+  }
+  // The id of a note deleted for good still names its place in a trip, which nobody else's note may take.
+  const gone = '22222222-2222-4222-8222-222222222222'; await deleteNote(owner, gone);
+  await owner.request('POST', '/deleted', { action: 'delete', id: gone });
+  assert.equal((await host(3).request('POST', '/save', { new_id: gone, title: 'Mine', content: 'x', visibility: 'public' })).status, 400);
+  assert.equal((await readTrip(owner)).data.notes.find((note) => note.id === gone).unavailable, true);
+  assert.deepEqual([count(db, 'trip_note_links'), count(db, 'trip_note_folders')], [2, 2]);
 });
 
 test('public notes are readable without exposing private notes', async (t) => {
@@ -168,6 +216,10 @@ test('a note’s images come in batches behind one access check, each failure on
   // Four images cost what one costs on its own, plus the one call any POST spends on its body; nothing per image.
   assert.ok(batchCalls <= owner.ctx.db.calls - before + 1, `${batchCalls} calls for four images`);
   assert.equal((await host(2).request('POST', '/assets', { note_id: note.id, sources })).status, 404);
+  // A note not saved yet shows its writer's own uploads, and nobody else's.
+  const unsaved = async (user) => (await user.request('POST', '/assets', { sources: sources.slice(0, 2) })).data.images
+    .map((image) => image.status ?? 200);
+  assert.deepEqual([await unsaved(owner), await unsaved(host(2))], [[200, 200], [404, 404]]);
   await link(owner, note);
   const trip = await host(2).request('POST', '/assets', { note_id: note.id, trip_id: 10, sources });
   assert.equal(trip.data.images.filter((image) => image.data_url).length, 3);
@@ -205,94 +257,330 @@ test('snapshot link, content and image persist as one transaction', async (t) =>
   assert.equal(count(db, 'trip_note_links'), 1);
   assert.equal(count(db, 'trip_note_snapshots'), 1);
   assert.equal(count(db, 'snapshot_assets'), 1);
+  // As many images as a snapshot takes still fit that one transaction, trip folder included.
+  const folder = (await owner.request('POST', '/trip', { action: 'folder_create', trip_id: 10, name: 'Transport' })).data;
+  const sources = Array.from({ length: 98 }, (_, at) => `fieldnotes://asset/${String(at).padStart(8, '0')}-0000-4000-8000-000000000000`);
+  const insert = db.prepare(`INSERT INTO note_assets (id, owner_id, mimetype, size, content_base64, created_at)
+    VALUES (?, 1, 'image/png', 24, ?, '')`);
+  for (const at of sources) insert.run(at.split('/').at(-1), png);
+  const full = await create(owner, { content: sources.map((at) => `![x](${at})`).join('') });
+  const added = await owner.request('POST', '/trip-add', { trip_id: 10, trip_folder_id: folder.id,
+    notes: [{ note_id: full.id, mode: 'snapshot' }] });
+  assert.deepEqual([added.data.added, count(db, 'snapshot_assets', 'note_id = ?', full.id)], [[full.id], 98]);
 });
 
-test('external image fetch pins checked DNS addresses through redirects and caps streamed bytes', async (t) => {
+// Stands in for every other website: `resolve` names a host's addresses, or a promise of them; `answer` gives
+// `[status, headers, ...chunks]` for a URL, or nothing for one that never replies, and a null chunk breaks the connection off.
+// Returns what was connected to.
+function internet(t, { resolve = () => ['93.184.216.34'], answer }) {
+  const requests = [];
+  t.mock.method(dns, 'lookup', async (host) => (await resolve(host))
+    .map((address) => ({ address, family: address.includes(':') ? 6 : 4 })));
+  t.mock.method(https, 'request', (url, options, callback) => {
+    const request = new EventEmitter();
+    options.signal.addEventListener('abort', () => request.emit('error', options.signal.reason));
+    const respond = (addresses) => {
+      requests.push({ url: url.href, addresses, servername: options.servername, agent: options.agent });
+      const [status, headers, ...chunks] = answer(url.href) || [];
+      const body = Readable.from((function* () {
+        for (const chunk of chunks) yield chunk ? Buffer.from(chunk) : assert.fail('The connection broke off.');
+      })());
+      if (status) queueMicrotask(() => callback(Object.assign(body, { statusCode: status, headers })));
+    };
+    request.end = () => options.lookup
+      ? options.lookup(url.hostname, { all: true }, (error, addresses) => error ? request.emit('error', error) : respond(addresses))
+      : respond(null);
+    return request;
+  });
+  return requests;
+}
+const PAGE = 'https://site.example.test/page'; const HTML = { 'content-type': 'text/html; charset=utf-8' };
+const PNG = Buffer.from(png, 'base64');
+const fetchPreview = (h, url, fields = {}) => h.request('POST', '/previews', { urls: [url], fetch: true, ...fields });
+
+test('only public HTTPS addresses are read, checked again after each redirect', { timeout: 10_000 }, async (t) => {
   const { owner, db } = await setup(t);
-  // Unfetchable images are left out of the snapshot instead of blocking it.
-  const snapshotWithout = async (note, trip) => { assert.equal((await link(owner, note, trip, 'snapshot')).status, 200);
-    assert.equal(count(db, 'snapshot_assets', 'note_id = ?', note.id), 0); };
-  const originalLookup = dns.lookup;
-  const originalRequest = https.request;
-  const image = await create(owner, { content: '![image](https://images.example.test/picture.png)' });
-  const requests = []; let resolutions = 0;
-  const publicAddress = [{ address: '93.184.216.34', family: 4 }];
-  const installResponse = (makeResponse) => {
-    https.request = (url, options, callback) => {
-      const request = new EventEmitter();
-      request.end = () => {
-        const respond = (pinnedAddresses) => {
-          requests.push({ hostname: url.hostname, pinnedAddresses, servername: options.servername, agent: options.agent });
-          queueMicrotask(() => callback(makeResponse(url)));
-        };
-        if (options.lookup) {
-          options.lookup(url.hostname, { all: true }, (error, addresses) => {
-            if (error) request.emit('error', error);
-            else respond(addresses);
-          });
-        } else respond(null);
-      };
-      return request;
-    };
+  const ok = { image: [200, { 'content-type': 'image/png' }, PNG], preview: [200, HTML, '<title>Found</title>'] };
+  // What each use does with an address, and whether anything came of it.
+  const uses = {
+    image: async (url, trip) => { const note = await create(owner, { content: `![x](${url})` }); await link(owner, note, trip, 'snapshot');
+      return count(db, 'snapshot_assets', 'note_id = ?', note.id) === 1; },
+    preview: async (url) => Object.keys((await fetchPreview(owner, url)).data.previews || {}).length === 1,
   };
-  try {
-    installResponse(() => {
-      const response = Readable.from([Buffer.from('png')]);
-      response.statusCode = 200;
-      response.headers = { 'content-type': 'image/png' };
-      return response;
-    });
-    dns.lookup = async () => [{ address: '127.0.0.1', family: 4 }];
-    await snapshotWithout(await create(owner, { title: 'Loopback', content: image.content }), 10);
-    dns.lookup = async () => [{ address: '2002::1', family: 6 }];
-    await snapshotWithout(await create(owner, { title: '6to4', content: image.content }), 10);
-    assert.equal(requests.length, 0);
-
-    dns.lookup = async (hostname) => {
-      if (hostname === 'inside.example.test') return [{ address: '169.254.169.254', family: 4 }];
-      resolutions += 1;
-      return resolutions === 1 ? publicAddress : [{ address: '169.254.169.254', family: 4 }];
-    };
-    installResponse(() => {
-      const response = Readable.from([Buffer.from('png')]);
-      response.statusCode = 200;
-      response.headers = { 'content-type': 'image/png', 'content-length': '3' };
-      return response;
-    });
-    assert.equal((await link(owner, image, 10, 'snapshot')).status, 200);
-    assert.equal(count(db, 'snapshot_assets', 'note_id = ?', image.id), 1);
-    assert.deepEqual(requests[0].pinnedAddresses, publicAddress);
-    assert.equal(requests[0].servername, 'images.example.test');
-    assert.equal(requests[0].agent, false);
-    assert.equal(resolutions, 1);
-
-    const redirectImage = await create(owner, { title: 'Redirect image', content: image.content });
-    resolutions = 0;
-    installResponse(() => {
-      const response = Readable.from([]);
-      response.statusCode = 302;
-      response.headers = { location: 'https://inside.example.test/private.png' };
-      return response;
-    });
-    const lookupsBeforeRedirect = requests.length;
-    await snapshotWithout(redirectImage, 20);
-    assert.equal(requests.length, lookupsBeforeRedirect + 1);
-    assert.equal(resolutions, 1);
-
-    const largeImage = await create(owner, { title: 'Large image', content: image.content });
-    resolutions = 0;
-    installResponse(() => {
-      const response = Readable.from([Buffer.alloc(4 * 1024 * 1024), Buffer.alloc(1)]);
-      response.statusCode = 200;
-      response.headers = { 'content-type': 'image/png' };
-      return response;
-    });
-    await snapshotWithout(largeImage, 30);
-    assert.equal(resolutions, 1);
-  } finally {
-    dns.lookup = originalLookup;
-    https.request = originalRequest;
+  const to = (location) => () => [302, { location }];
+  let looked = 0; const changing = () => (looked++ ? ['169.254.169.254'] : ['93.184.216.34']);
+  const privately = (host) => (host === 'inside.example.test' ? ['10.0.0.8'] : ['93.184.216.34']);
+  const cases = [
+    ['public host', PAGE, {}, 1, true],
+    ...['http://site.example.test/', 'https://user:pass@site.example.test/', 'https://localhost/', 'https://printer.local/',
+      'https://127.0.0.1/', 'https://2130706433/', 'https://0x7f.1/', 'https://0177.0.0.1/', 'https://10.1.2.3/',
+      'https://169.254.169.254/', 'https://[::1]/', 'https://[::ffff:127.0.0.1]/', 'https://[fd00::1]/', 'https://[2002:7f00:1::]/',
+      'https://[64:ff9b::7f00:1]/']
+      .map((url) => [url, url, {}, 0, false]),
+    ...['127.0.0.1', '100.64.0.1', '198.18.0.1', '2002::1', 'fe80::1'].map((address) => [`resolves to ${address}`, PAGE,
+      { resolve: () => [address] }, 0, false]),
+    ['one private address among public ones', PAGE, { resolve: () => ['93.184.216.34', '192.168.1.1'] }, 0, false],
+    ['redirect to a private host', PAGE, { resolve: privately, answer: to('https://inside.example.test/') }, 1, false],
+    ['redirect to a private address', PAGE, { answer: to('https://[::1]/') }, 1, false],
+    ['redirect away from HTTPS', PAGE, { answer: to('http://site.example.test/') }, 1, false],
+    ['name that changes to a private address', PAGE, { resolve: changing, answer: to('/again') }, 1, false],
+    ['redirects without end', PAGE, { answer: to('/again') }, 4, false],
+    ['another content type', PAGE, { answer: () => [200, { 'content-type': 'application/octet-stream' }, PNG] }, 1, false],
+    ['an error', PAGE, { answer: () => [500, HTML, '<title>Oops</title>'] }, 1, false],
+    ['no reply', PAGE, { answer: () => null }, 1, false],
+    ['a name without an answer', PAGE, { resolve: () => new Promise(() => {}) }, 0, false],
+  ];
+  const { timeout } = AbortSignal; t.mock.method(AbortSignal, 'timeout', () => timeout.call(AbortSignal, 30));
+  for (const [use, run] of Object.entries(uses)) {
+    for (const [name, url, web, connections, found] of cases) {
+      looked = 0; db.exec('DELETE FROM link_previews');
+      const requests = internet(t, { answer: () => ok[use], ...web });
+      assert.equal(await run(url, 10), found, `${use}: ${name}`);
+      const first = requests.filter((request) => !/favicon/.test(request.url));
+      assert.equal(first.length, connections, `${use}: ${name}`);
+      if (found) assert.deepEqual([first[0].addresses, first[0].servername, first[0].agent],
+        [[{ address: '93.184.216.34', family: 4 }], 'site.example.test', false]);
+    }
   }
+  for (const [headers, ...chunks] of [[{}, Buffer.alloc(4 * 1024 * 1024), Buffer.alloc(1)], [{ 'content-length': '99999999' }, PNG]]) {
+    internet(t, { answer: () => [200, { 'content-type': 'image/png', ...headers }, ...chunks] });
+    assert.equal(await uses.image(PAGE, 10), false);
+  }
+  // One that breaks off, or cannot be reached, leaves the others shown with it alone.
+  const broken = ['half', 'refused', 'inside'].map((name) => `https://${name}.example.test/`);
+  const whole = 'https://site.example.test/whole';
+  const errors = { 'refused.example.test': 'ENOTFOUND',
+    'inside.example.test': 'egress: inside.example.test resolves to a blocked address (10.0.0.8)' };
+  internet(t, { resolve: (host) => { if (errors[host]) throw new Error(errors[host]); return ['93.184.216.34']; },
+    answer: (url) => [200, { 'content-type': 'image/png' }, ...(url === whole ? [PNG] : [PNG, null])] });
+  const sources = [...broken, whole]; const note = await create(owner, { content: sources.map((source) => `![x](${source})`).join('') });
+  const { images } = (await owner.request('POST', '/assets', { note_id: note.id, sources })).data;
+  assert.deepEqual(images.map((image) => image.status ?? 'shown'), [502, 502, 502, 'shown']);
+});
+
+test('previews hold plain text and pictures checked by their bytes', async (t) => {
+  const { owner } = await setup(t);
+  const look = async (url, pages) => {
+    const requests = internet(t, { answer: (href) => pages[href] || [404, HTML] });
+    const { previews } = (await fetchPreview(owner, url)).data;
+    return { preview: Object.values(previews)[0], asked: requests.map((request) => request.url) };
+  };
+  const head = (...tags) => [200, HTML, `<html><head>${tags.join('')}</head>`];
+  const cover = 'https://cdn.example.test/cover'; const type = (value, bytes = PNG) => [200, { 'content-type': value }, bytes];
+  const data = `data:image/png;base64,${png}`;
+  const full = await look(`${PAGE}#part`, { [PAGE]: head('<title>Plain</title>',
+    `<meta content="${cover}" property='og:image'>`,
+    '<meta property="og:title" content="&lt;b&gt;Kyoto&lt;/b&gt; &amp; \u202eNara\u0007 &#x4eac;">',
+    `<meta name=description content="${'长'.repeat(400)}">`, '<link rel="shortcut icon" href="/i.png">'),
+  [cover]: type('image/jpeg'), 'https://site.example.test/i.png': type('image/png') });
+  assert.deepEqual([full.preview.title, full.preview.image, full.preview.icon], ['<b>Kyoto</b> & Nara 京', data, data]);
+  assert.equal(full.preview.description, `${'长'.repeat(299)}…`);
+  // Pictures that are something else, or too large, are left out; the rest stands. A page longer than what is read keeps its head.
+  for (const wrong of [type('image/png', Buffer.from('<svg onload=alert(1)>')), type('text/html', PNG),
+    type('image/png', Buffer.concat([PNG, Buffer.alloc(256 * 1024)]))]) {
+    const { preview } = await look(PAGE, { [cover]: wrong,
+      [PAGE]: [...head('<title>Long</title>', `<meta property="og:image" content="${cover}">`), 'x'.repeat(600 * 1024)] });
+    assert.deepEqual(preview, { title: 'Long', description: '', image: null, icon: null, blocked: null });
+  }
+  const latin = await look(PAGE, { [PAGE]: [200, { 'content-type': 'text/html; charset=shift_jis' },
+    Buffer.concat([Buffer.from('<title>'), Buffer.from([0x8b, 0x9e]), Buffer.from('</title>')])] });
+  assert.equal(latin.preview.title, '京');
+
+  const json = (value) => [200, { 'content-type': 'application/json' }, JSON.stringify(value)];
+  const oembed = 'https://www.youtube.com/oembed?format=json&url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ';
+  const video = await look('https://youtu.be/dQw4w9WgXcQ?t=3', {
+    [oembed]: json({ title: 'Walk', html: '<iframe>', thumbnail_url: 'https://127.0.0.1/' }),
+    'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg': type('image/jpeg') });
+  assert.deepEqual(video.preview, { title: 'Walk', description: '', image: data, icon: null, blocked: null });
+  // A Douyin short link is followed only as far as the address that names the video.
+  const douyin = await look('https://v.douyin.com/abc/', {
+    'https://v.douyin.com/abc/': [302, { location: 'https://www.douyin.com/video/7300000000000000000' }],
+    'https://open.douyin.com/api/douyin/v1/video/get_iframe_by_video?video_id=7300000000000000000':
+      json({ data: { video_title: '京都' } }) });
+  assert.equal(douyin.preview.title, '京都'); assert.equal(douyin.asked.length, 2);
+  // A post of pictures, or a short link to one, ends there, with nothing for an admin to allow.
+  const post = 'https://www.iesdouyin.com/share/note/7300000000000000000/'; const short = 'https://v.douyin.com/def/';
+  assert.deepEqual(await look(short, { [short]: [302, { location: post }] }), { preview: undefined, asked: [short] });
+  assert.deepEqual(await look(post, {}), { preview: undefined, asked: [] });
+  // TikTok tells about videos and photo posts alike in a script of the page, whichever address was shared; the smaller cover will do.
+  const id = '7300000000000000000'; const page = `https://www.tiktok.com/@/video/${id}`; const small = 'https://p16.tiktokcdn.com/480';
+  const script = '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"';
+  const tiktok = (video, desc = 'Kyoto <3 \u202eNara') => [200, HTML, `${'x'.repeat(520 * 1024)}${script}
+    type="application/json">${JSON.stringify({ __DEFAULT_SCOPE__: { 'webapp.video-detail': { itemInfo: { itemStruct: { desc, video } },
+    shareMeta: { title: 'Someone on TikTok' } } } })}</script>`];
+  const both = { zoomCover: { 480: small }, cover };
+  for (const [url, target, answer, title, picture] of [
+    [`https://www.tiktok.com/@a.b/video/${id}`, null, tiktok(both), 'Kyoto <3 Nara', small],
+    [`https://www.tiktok.com/@a/photo/${id}`, null, tiktok({ cover }), 'Kyoto <3 Nara', cover],
+    ['https://vm.tiktok.com/ZN8/', `/@a/photo/${id}?_r=1`, tiktok({ cover }, ''), 'Someone on TikTok', cover],
+    ['https://www.tiktok.com/t/ZP8/', `/@a/video/${id}?_r=1`, tiktok(both), 'Kyoto <3 Nara', small]]) {
+    const { preview, asked } = await look(url, { [page]: answer, [picture]: type('image/jpeg'),
+      ...(target ? { [url]: [301, { location: `https://www.tiktok.com${target}` }] } : {}) });
+    assert.deepEqual([preview.title, preview.image], [title, data], url);
+    assert.deepEqual(asked, [...(target ? [url] : []), page, picture], url);
+  }
+  // One taken down, or a page that no longer says it this way, leaves the card as it was.
+  for (const answer of [[200, HTML, '<title>TikTok - Make Your Day</title>'],
+    [200, HTML, `${script}>{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"statusCode":10204}}}</script>`]])
+    assert.equal((await look(page.replace('@', '@a'), { [page]: answer })).preview, undefined);
+  for (const url of ['https://www.bilibili.com/video/BV1xx411c7mD', 'https://b23.tv/abc', SHARED, 'https://xhslink.cn/o/hG5fE4dC3bA'])
+    assert.deepEqual(await look(url, {}), { preview: undefined, asked: [] }, url);
+});
+
+test('sites are told by exact host, and looks only by well-formed links', () => {
+  const id = 'dQw4w9WgXcQ'; const long = '7300000000000000000';
+  for (const [url, site, found, video = true] of [[`https://www.youtube.com/watch?v=${id}&t=9`, 'youtube', id],
+    [`https://youtu.be/${id}`, 'youtube', id],
+    [`https://m.youtube.com/shorts/${id}`, 'youtube', id], ['https://www.bilibili.com/video/BV1xx411c7mD/?p=2', 'bilibili', 'BV1xx411c7mD'],
+    ['https://b23.tv/aBc12', 'bilibili', null], ['https://vimeo.com/76979871', 'vimeo', '76979871'],
+    ['https://vimeo.com/76979871/0a1b2c3d4e', 'vimeo', '76979871/0a1b2c3d4e'], [`https://www.douyin.com/video/${long}`, 'douyin', long],
+    [`https://www.iesdouyin.com/share/note/${long}/`, 'douyin', null, false],
+    ['https://v.douyin.com/aBc/', 'douyin', null], [`https://www.tiktok.com/@a.b/video/${long}`, 'tiktok', long],
+    ['https://vm.tiktok.com/Z/', 'tiktok', null], ['https://www.tiktok.com/t/ZP8/', 'tiktok', null],
+    [`https://www.tiktok.com/@a.b/photo/${long}?_r=1`, 'tiktok', long, false], [SHARED, 'xiaohongshu', null, false],
+    ['http://xhslink.com/o/aB3cD4eF5gH', 'xiaohongshu', null, false], ['https://xhslink.cn/m/kL6mN7pQ8rS', 'xiaohongshu', null, false]])
+    assert.deepEqual(siteOf(url), { site, id: found, video }, url);
+  for (const url of [`https://www.youtube.com.evil.test/watch?v=${id}`, `https://evil.test/www.youtube.com/watch?v=${id}`,
+    `https://notyoutube.com/watch?v=${id}`, `https://www.youtube.com@evil.test/watch?v=${id}`, `https://www.youtube.com:8443/watch?v=${id}`,
+    'https://www.youtube.com/watch?v=short', 'https://www.youtube.com/@channel', `https://yоutube.com/watch?v=${id}`,
+    `javascript:https://youtu.be/${id}`,
+    `<iframe src="https://youtu.be/${id}">`, 'https://vimeo.com/about', 'https://b23.tv/a/b',
+    'https://www.bilibili.com/read/cv123', 'https://www.tiktok.com/@a', 'https://www.tiktok.com/tag/kyoto',
+    'https://xhslink.com.evil.test/o/1'])
+    assert.equal(siteOf(url), null, url);
+  assert.equal(previewKey(`${SHARED}#x`), SHARED, 'what a share adds to an address stays');
+  assert.deepEqual(styledLinks(`[a](https://a.test "mention") [b](https://b.test/x#y "bookmark") https://c.test
+    [d](https://d.test "my title") [e](javascript:1 "embed") [f](https://a.test/ "embed")`), ['https://a.test/', 'https://b.test/x']);
+});
+
+test('only an editor’s choice fetches a preview; readers see what is kept', async (t) => {
+  const { owner, host, db } = await setup(t); const member = host(2); const outsider = host(3); const other = 'https://other.example.test/';
+  internet(t, { answer: (url) => (/favicon/.test(url) ? [404, HTML] : [200, HTML, `<title>${new URL(url).hostname}</title>`]) });
+  const note = await create(owner, { content: `[x](${PAGE} "bookmark")\nhttps://plain.example.test/` });
+  await shareNote(owner, note.id, [{ user_id: 2, role: 'viewer' }]);
+  const read = (h, urls, fields = { note_id: note.id }) => h.request('POST', '/previews', { urls, ...fields });
+  for (const [name, h, status] of [['viewer', member, 403], ['outsider', outsider, 404]])
+    assert.equal((await fetchPreview(h, PAGE, { note_id: note.id })).status, status, name);
+  assert.equal(count(db, 'link_previews'), 0);
+  assert.equal((await fetchPreview(owner, PAGE, { note_id: note.id })).data.previews[PAGE].title, 'site.example.test');
+  await fetchPreview(owner, other); await fetchPreview(owner, 'https://plain.example.test/');
+  // A reader learns of no address their note does not show with a look, kept though it may be.
+  assert.deepEqual(Object.keys((await read(member, [PAGE, other, 'https://plain.example.test/'])).data.previews), [PAGE]);
+  assert.equal((await read(outsider, [PAGE])).status, 404);
+  assert.equal((await read(owner, [PAGE], {})).status, 400);
+  assert.equal((await read(owner, [PAGE, other], { note_id: note.id, fetch: true })).status, 400);
+
+  // On a trip page TREK says who may edit; whoever the calling plugin names changes nothing.
+  const trip = (h, fields) => main.exports.trip({ action: 'previews', trip_id: 10, note_id: note.id, urls: [PAGE], ...fields }, h.ctx)
+    .then(outcome);
+  const readOnly = host(2, { trips: { 10: { members: [1, 2], data: { id: 10, user_id: 1 }, canEditTrip: false } } });
+  await link(owner, note);
+  assert.equal((await trip(owner, { fetch: true })).status, 404, 'a live note is its author’s to change');
+  assert.deepEqual(Object.keys((await trip(readOnly)).data.previews), [PAGE]);
+  await owner.request('POST', '/trip', { action: 'snapshot_convert', trip_id: 10, note_id: note.id });
+  assert.equal((await trip(readOnly, { fetch: true, actor_id: 1 })).status, 403);
+  assert.equal((await trip(outsider, { actor_id: 1 })).status, 403);
+  assert.equal((await trip(member, { fetch: true })).status, 200);
+});
+
+test('a page of long words is read at once', async (t) => {
+  const { owner } = await setup(t); const words = `<meta ${'a'.repeat(4000)}>`.repeat(100);
+  internet(t, { answer: () => [200, HTML, `${words}<title>Found</title>`] });
+  const from = performance.now(); const { previews } = (await fetchPreview(owner, PAGE)).data;
+  assert.equal(previews[PAGE].title, 'Found'); assert.ok(performance.now() - from < 300);
+  internet(t, { answer: () => [200, HTML, '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"'.repeat(20000)] });
+  const next = performance.now(); await fetchPreview(owner, 'https://www.tiktok.com/@a/video/7300000000000000001');
+  assert.ok(performance.now() - next < 1500);
+});
+
+test('unclosed openings read in one go', async (t) => {
+  const { owner, db } = await setup(t); const target = await create(owner, { title: 'Kyoto' }); const note = await create(owner);
+  // The best of a few tries: how long the note's backlinks, search and pictures take when it holds `opening` over and over.
+  const time = async (opening, chars) => {
+    db.prepare('UPDATE notes SET content = ? WHERE id = ?').run(`Kyoto ${opening.repeat(chars / opening.length)}`, note.id);
+    let best = Infinity;
+    for (let turn = 0; turn < 3; turn += 1) {
+      const from = performance.now(); await owner.request('GET', '/backlinks', {}, { note_id: target.id });
+      await owner.request('GET', '/notes', {}, { q: 'nowhere' });
+      await owner.request('GET', '/asset', {}, { note_id: note.id, source: 'https://images.example.test/a.png' });
+      best = Math.min(best, performance.now() - from);
+    }
+    return best;
+  };
+  for (const opening of ['[', '![', '![](a', '![](a "', '[[a|', '[](a', '<a']) {
+    const [short, long] = [await time(opening, 5000), await time(opening, 40_000)];
+    // Eight times the text takes about eight times as long; read again from every opening it would take sixty-four.
+    assert.ok(long < short * 24, `${opening}: ${short.toFixed(1)} ms, then ${long.toFixed(1)} ms`);
+  }
+});
+
+test('kept previews outlive a failed look, and leave once unused or over their share', async (t) => {
+  const { owner, db } = await setup(t); let up = true;
+  internet(t, { answer: (url) => (up && !/favicon/.test(url) ? [200, HTML, '<title>Kept</title>'] : [503, HTML]) });
+  const urls = () => db.prepare('SELECT url FROM link_previews ORDER BY url').all().map((row) => row.url);
+  const at = (name) => `https://${name}.example.test/`;
+  await create(owner, { content: `[a](${at('shown')} "mention")` });
+  const gone = await create(owner, { content: `[a](${at('snapshot')} "mention")` }); await link(owner, gone, 10, 'snapshot');
+  await owner.request('POST', '/save', { ...gone, content: 'Changed' });
+  // Links are kept under their normal form, however a note writes them, and wherever: past more text than is read at a time, in a
+  // version, or as a picture.
+  const written = ['https://bare.example.test', 'https://zh.example.test/wiki/东京', 'https://Upper.example.test/a#part'];
+  const version = db.prepare("INSERT INTO note_versions (id, note_id, edited_at, title, content) VALUES (?, ?, '', '', ?)");
+  version.run('long', gone.id, `[](${'x'.repeat(5_000_000)}`); version.run('kept', gone.id, `[a](${written[0]} "bookmark")`);
+  const picture = 'https://pictures.example.test'; const others = await create(owner, { content:
+    `[a](${written[1]} "mention")[a](<${written[2]}> 'embed')![a](${picture})` });
+  for (const name of ['shown', 'snapshot', 'unused']) await fetchPreview(owner, at(name));
+  for (const link of [...written, picture]) await fetchPreview(owner, link);
+  const always = [...written, picture].map(previewKey);
+  up = false; assert.equal((await fetchPreview(owner, at('shown'))).data.previews[at('shown')].title, 'Kept'); up = true;
+  db.prepare('UPDATE link_previews SET checked_at = ?').run(new Date(Date.now() - 2 * DAY_MS).toISOString());
+  await fetchPreview(owner, at('new'));
+  assert.deepEqual(urls(), [...always, ...['new', 'shown', 'snapshot'].map(at)].sort());
+  const shown = await owner.request('POST', '/previews', { note_id: others.id, urls: always });
+  assert.deepEqual(Object.keys(shown.data.previews).sort(), always.slice(1, 3).sort());
+  db.prepare("UPDATE link_previews SET bytes = ?, fetched_at = '2020-01-01' WHERE url = ?").run(16 * 1024 * 1024, at('shown'));
+  await fetchPreview(owner, at('new'));
+  assert.deepEqual(urls(), [...always, ...['new', 'snapshot'].map(at)].sort());
+});
+
+test('pictures cost one write a batch', async (t) => {
+  const { owner, db } = await setup(t); let bytes = PNG;
+  const requests = internet(t, { answer: () => (bytes ? [200, { 'content-type': 'image/png' }, bytes] : [503, {}]) });
+  const pictures = async (host, length) => { const sources = Array.from({ length }, (_, at) => `https://${host}.example.test/${at}.png`);
+    return { sources, note: await create(owner, { content: sources.map((source) => `![x](${source})`).join('') }) }; };
+  const show = ({ note, sources }) => owner.request('POST', '/assets', { note_id: note.id, sources });
+  const cost = async (run) => { const before = owner.ctx.db.calls; await run(); return owner.ctx.db.calls - before; };
+  const one = await pictures('one', 1); const batch = await pictures('batch', assetBatch); const many = await pictures('many', 60);
+  await owner.request('GET', '/notes');
+  assert.equal(await cost(() => show(batch)), await cost(() => show(one)));
+  const uncopied = await pictures('uncopied', 1);
+  assert.equal(await cost(() => link(owner, many.note, 10, 'snapshot')), await cost(() => link(owner, uncopied.note, 10, 'snapshot')));
+  assert.equal(count(db, 'snapshot_assets', 'note_id = ?', many.note.id), 60);
+
+  // A picture that cannot be kept is shown all the same, and so are the others.
+  const { source } = (await upload(owner)).data; const mixed = await pictures('mixed', 1);
+  await owner.request('POST', '/save', { ...mixed.note, content: `${mixed.note.content}![x](${source})` });
+  owner.ctx.db.failTxAt = 1; const shown = await show({ note: mixed.note, sources: [...mixed.sources, source] });
+  assert.ok(shown.data.images.length === 2 && shown.data.images.every((image) => image.data_url)); owner.ctx.db.failTxAt = 0;
+
+  // Large ones come a few to an answer, each fetched once.
+  bytes = Buffer.concat([PNG, Buffer.alloc(3_500_000)]); const large = await pictures('large', assetBatch); requests.length = 0;
+  for (let rest = large.sources; rest.length;) ({ rest } = (await show({ note: large.note, sources: rest })).data);
+  assert.equal(requests.length, assetBatch);
+});
+
+test('a changing picture is fetched again', async (t) => {
+  const { owner, db } = await setup(t); let frame = 1; const source = 'https://webcam.example.test/now.png';
+  const requests = internet(t, { answer: () => (frame ? [200, { 'content-type': 'image/png' }, PNG, Buffer.from([frame])] : [503, {}]) });
+  const note = await create(owner, { content: `![x](${source})` });
+  const show = async (fields = {}) => Buffer.from((await owner.request('POST', '/trip', { action: 'assets', trip_id: 10, note_id: note.id,
+    sources: [source], ...fields })).data.images[0].data_url.split(',')[1], 'base64').at(-1);
+  const later = (hours) => db.prepare('UPDATE link_previews SET fetched_at = ?').run(new Date(Date.now() - hours * 3600_000).toISOString());
+  await link(owner, note); await link(owner, note, 20, 'snapshot'); assert.equal(await show(), 1);
+  frame = 2; assert.equal(await show(), 1, 'kept for a while');
+  later(2); assert.equal(await show(), 2);
+  frame = 0; later(48); assert.deepEqual([await show(), await show()], [2, 2], 'the last one seen, while the site is away');
+  assert.equal(requests.length, 3); assert.equal(await show({ trip_id: 20 }), 1, 'a snapshot keeps the picture it was taken with');
 });
 
 const age = (db, column, assetId, ms) =>
@@ -389,8 +677,9 @@ test('a trip reads its own places, bookings, days and stays as cards, never anot
       metadata: JSON.stringify({ airline: 'Example Air', flight_number: 'ZZ123', seat: '99Z', price: '4321' }), endpoints: [
         { role: 'from', name: 'Taipei Taoyuan', code: 'TPE', local_time: '10:00', local_date: '2027-03-02', timezone: 'Asia/Taipei' },
         { role: 'to', name: 'Tokyo Narita', code: 'NRT', local_time: '13:05', local_date: '2027-03-02', timezone: 'Asia/Tokyo' }],
-      travelers: [{ user_id: 1, username: 'Tangerine' }] },
+      travelers: [{ user_id: 1, username: 'Avery' }] },
       { id: 44, trip_id: 10, type: 'hotel', title: 'Example Inn', accommodation_id: 23, confirmation_number: '1234567890' }],
+    files: [{ id: 6, original_name: 'Ticket.pdf', mime_type: 'application/pdf', file_size: 30, content_base64: 'U0VDUkVU' }],
     accommodations: [{ id: 23, trip_id: 10, place_id: 331, start_day_id: 101, end_day_id: 102, check_in: '15:00', check_out: '11:00',
       confirmation: '1234567890', place_name: 'Example Inn' }] };
   const korea = { members: [1, 2], data: { id: 20, user_id: 1, title: 'Korea' },
@@ -400,8 +689,10 @@ test('a trip reads its own places, bookings, days and stays as cards, never anot
 
   // An editor lists everything; a hotel booking appears once, as its stay.
   const listed = (await objects(owner)).data.objects;
-  assert.deepEqual(listed.map((card) => card.ref), ['day/101', 'day/102', 'stay/23', 'booking/39', 'place/501', 'place/502']);
-  assert.doesNotMatch(JSON.stringify(listed), /ABC123|1234567890|4321|Tangerine/);
+  assert.deepEqual(listed.map((card) => card.ref), ['day/101', 'day/102', 'stay/23', 'booking/39', 'place/501', 'place/502', 'file/6']);
+  assert.doesNotMatch(JSON.stringify(listed), /ABC123|1234567890|4321|Avery|U0VDUkVU/);
+  assert.deepEqual(listed.at(-1), { ref: 'file/6', kind: 'file', name: 'Ticket.pdf', type: 'application/pdf', size: 30,
+    link: '/trips/10/files' });
   const card = (ref) => listed.find((item) => item.ref === ref);
   // A day runs in the plan's order: its places, and the flight set before them; then where the night is spent.
   assert.deepEqual(card('day/101').stops.map((stop) => [stop.time, stop.icon, stop.name]),
@@ -416,8 +707,8 @@ test('a trip reads its own places, bookings, days and stays as cards, never anot
   assert.deepEqual([card('stay/23').check_in, card('stay/23').from.date], ['15:00', '2027-03-02']);
 
   // A note's references resolve within this trip only; another trip's place is simply not there.
-  const resolved = (await objects(owner, { refs: ['place/501', 'booking/44', 'place/900', 'day/999'] })).data.objects;
-  assert.deepEqual(resolved.map((item) => item.ref), ['booking/44', 'place/501']);
+  const resolved = (await objects(owner, { refs: ['place/501', 'booking/44', 'place/900', 'day/999', 'file/6', 'file/7'] })).data.objects;
+  assert.deepEqual(resolved.map((item) => item.ref), ['booking/44', 'place/501', 'file/6']);
   assert.equal((await objects(owner, { refs: ['note/1'] })).status, 400);
   // Any member reads the cards a snapshot shows; only editors list what there is to insert.
   const reader = host(2, { trips: { 10: { ...japan, canEditTrip: false } } });
@@ -505,19 +796,46 @@ test('co-editing releases images removed from the shared document', async (t) =>
   assert.equal(db.prepare('SELECT released_at FROM note_assets').get().released_at, null);
 });
 
-test('external images outside the plugin egress list explain why they cannot load and never block a snapshot', async (t) => {
-  const { owner } = await setup(t);
-  const originalLookup = dns.lookup;
-  dns.lookup = async (hostname) => { throw new Error(`egress: DNS lookup for ${hostname} is not in the plugin's declared hosts`); };
-  try {
-    const note = await create(owner, { content: '![view](https://images.example.test/view.jpg)' });
-    const result = await owner.request('GET', '/asset', {}, { note_id: note.id, source: 'https://images.example.test/view.jpg' });
-    assert.equal(result.status, 403); assert.match(result.data.error, /host is not allowed/);
-    assert.equal((await link(owner, note, 10, 'snapshot')).status, 200);
-    const frozen = await owner.request('GET', '/asset', {},
-      { note_id: note.id, trip_id: 10, source: 'https://images.example.test/view.jpg' });
-    assert.equal(frozen.status, 403);
-  } finally { dns.lookup = originalLookup; }
+test('pictures and previews both name a site not allowed yet, and share what it gives', async (t) => {
+  const { owner, db } = await setup(t); const allowed = new Set();
+  const resolve = (host) => { if (allowed.has(host)) return ['93.184.216.34'];
+    throw new Error(`egress: DNS lookup for ${host} is not in the plugin's declared hosts`); };
+  // What it names is what an admin should allow: the whole site, unless its domain may be shared.
+  for (const [host, allow] of [['live.staticflickr.com', '*.staticflickr.com'], ['www.japan-guide.com', '*.japan-guide.com'],
+    ['Example.com', '*.example.com'], ['a_b.example.com', '*.example.com'], ['www.city.kyoto.jp', '*.city.kyoto.jp'],
+    ['news.bbc.co.uk', '*.bbc.co.uk'], ['a.b.sina.com.cn', '*.sina.com.cn'], ['co.uk', 'co.uk'], ['www.gov.uk', 'www.gov.uk'],
+    ['img.city.kyoto.jp', 'img.city.kyoto.jp'], ['shop.uk.com', 'shop.uk.com'], ['me.github.io', 'me.github.io'],
+    ['me.s3.amazonaws.com', 'me.s3.amazonaws.com'], ['d1.cloudfront.net', 'd1.cloudfront.net'], ['93.184.216.34', '93.184.216.34'],
+    ['a_b.github.io', null], ['2606:4700::1111', null]]) {
+    assert.equal(allowance(host), allow, host);
+    if (allow) assert.match(allow, TREK_HOST, host);
+  }
+  const cover = 'https://cdn.example.test/cover.png'; const picture = 'https://images.example.com/view.png';
+  const requests = internet(t, { resolve, answer: (url) => url === PAGE ? [200, HTML,
+    `<title>Kyoto</title><meta property="og:image" content="${cover}">`]
+    : [200, { 'content-type': 'image/png' }, PNG] });
+  const note = await create(owner, { content: `![view](${picture})\n\n[x](${PAGE} "bookmark")` });
+  const show = async () => (await owner.request('POST', '/assets', { note_id: note.id, sources: [picture] })).data.images[0];
+  const look = async (fields = { fetch: true }) =>
+    (await owner.request('POST', '/previews', { note_id: note.id, urls: [PAGE], ...fields })).data.previews[PAGE];
+  assert.deepEqual([(await show()).status, (await show()).params], [403, { host: '*.example.com' }]);
+  const { blocked, title } = await look(); assert.deepEqual([blocked, title], ['site.example.test', '']);
+  assert.deepEqual(await look({}), await look(), 'readers are told as well');
+  // A snapshot is taken all the same, and says the same of the picture it could not copy.
+  await link(owner, note, 10, 'snapshot');
+  assert.equal((await owner.request('GET', '/asset', {}, { note_id: note.id, trip_id: 10, source: picture })).status, 403);
+  assert.equal(requests.length, 0);
+
+  allowed.add('site.example.test').add('images.example.com');
+  assert.deepEqual([(await look()).title, (await look({})).blocked], ['Kyoto', 'cdn.example.test'], 'only the cover still waits');
+  allowed.delete('site.example.test'); assert.equal((await look()).title, 'Kyoto', 'what is kept outlives a refusal');
+  for (let time = 0; time < 2; time += 1) assert.equal((await show()).data_url, `data:image/png;base64,${png}`);
+  await link(owner, note, 20, 'snapshot'); assert.equal(count(db, 'snapshot_assets'), 1);
+  assert.equal(requests.filter((request) => request.url === picture).length, 1, 'fetched once for every use');
+  // Past the share they have together, pictures go first, however new: showing one brings it back.
+  db.prepare('UPDATE link_previews SET bytes = ? WHERE url = ?').run(16 * 1024 * 1024, PAGE);
+  db.exec('DELETE FROM link_previews WHERE title = \'\'');
+  await show(); assert.deepEqual(db.prepare('SELECT url FROM link_previews').all().map((row) => row.url), [PAGE]);
 });
 
 test('uploads stop once stored images and snapshot copies fill their share of the plugin database', async (t) => {
@@ -534,9 +852,15 @@ test('uploads stop once stored images and snapshot copies fill their share of th
 test('user erasure and export include uploaded images', async (t) => {
   const { owner, host, db } = await setup(t);
   const { source } = (await upload(owner)).data; await upload(host(2));
-  await create(owner, { content: `![photo](${source})` });
+  internet(t, { answer: (url) => [200, HTML, `<title>${url}</title>`] });
+  const [secret, common] = ['https://private.example.test/?key=1', 'https://common.example.test/'];
+  await create(owner, { content: `![photo](${source})[a](${secret} "bookmark")[b](${common} "bookmark")` });
+  await create(host(2), { content: `[b](${common} "bookmark")` });
+  for (const url of [secret, common, 'https://draft.example.test/']) await fetchPreview(owner, url);
   assert.equal((await owner.run(main).exportUserData(1)).noteAssets.length, 1);
   await owner.run(main).deleteUserData(1);
+  assert.deepEqual(db.prepare('SELECT url FROM link_previews ORDER BY url').all().map((row) => row.url),
+    [common, 'https://draft.example.test/'], 'what only their notes showed goes at once');
   assert.deepEqual(db.prepare('SELECT owner_id FROM note_assets').all().map((row) => row.owner_id), [2]);
 });
 
@@ -564,7 +888,9 @@ test('private notes support explicit editors without granting sharing control', 
   assert.equal(readableNote.status, 200); assert.equal(readableNote.data.can_edit, true);
   const changed = await editor.request('POST', '/save', { ...note, title: 'Edited together' });
   assert.equal(changed.status, 200); assert.equal(changed.data.title, 'Edited together');
+  const writing = await collabClient(editor, note.id);
   assert.equal((await shareNote(owner, note.id, [{ user_id: 2, role: 'viewer' }])).status, 200);
+  writing.doc.getText('content').insert(0, 'Too late '); assert.equal((await writing.sync()).status, 403);
   assert.equal((await editor.request('POST', '/save', { ...changed.data, title: 'Should fail' })).status, 403);
   assert.equal((await shareNote(editor, note.id, [{ user_id: 1, role: 'viewer' }])).status, 404);
   assert.equal((await shareNote(owner, note.id, [{ user_id: 2, role: 'none' }])).status, 200);
@@ -576,12 +902,12 @@ test('a member of someone else\'s trip can share with the trip owner', async (t)
   // The real host's member list leaves out the owner, unlike the shared fixtures, while its user reads still count the owner
   // as sharing the trip (TREK 5.1.4 sharesTripWith); the SDK mock checks members only.
   const member = host(2, { trips: { 40: { members: [2], data: { id: 40, user_id: 1, title: 'Osaka' } } } });
-  member.ctx.users.getById = async (id) => (id === 1 ? { id: 1, display_name: 'Tangerine' } : null);
+  member.ctx.users.getById = async (id) => (id === 1 ? { id: 1, display_name: 'Avery' } : null);
   const note = await create(member);
   const people = await member.request('GET', '/collaborators', {}, { note_id: note.id });
   assert.equal(people.status, 200);
   assert.deepEqual(people.data.candidates.map((person) => person.id), [1]);
-  assert.equal(people.data.candidates[0].display_name, 'Tangerine');
+  assert.equal(people.data.candidates[0].display_name, 'Avery');
   assert.equal((await shareNote(member, note.id, [{ user_id: 1, role: 'editor' }])).status, 200);
 });
 
@@ -628,9 +954,9 @@ test('folder permissions inherit without allowing public visibility to bypass pr
   const hiddenPublicNote = await create(owner, { folder_id: privateChild.id, title: 'Hidden public note' });
   db.prepare("UPDATE notes SET visibility = 'public' WHERE id = ?").run(hiddenPublicNote.id);
   assert.equal((await viewer.request('GET', '/public')).data.notes.some((item) => item.id === hiddenPublicNote.id), false);
-  const reference = await owner.request('GET', '/reference', {}, { ref: `fieldnotes://note/${note.id}` });
-  assert.deepEqual(reference.data, { reference: `fieldnotes://note/${note.id}`, id: note.id, title: 'Edited through folder' });
-  assert.equal((await viewer.request('GET', '/reference', {}, { ref: `fieldnotes://note/${hiddenPublicNote.id}` })).data.unavailable, true);
+  assert.deepEqual(await resolve(owner, `fieldnotes://note/${note.id}`),
+    { reference: `fieldnotes://note/${note.id}`, id: note.id, title: 'Edited through folder' });
+  assert.equal((await resolve(viewer, `fieldnotes://note/${hiddenPublicNote.id}`)).unavailable, true);
 });
 
 test('a note or folder lives in one library, and moves between them with what its mover owns inside', async (t) => {
@@ -783,11 +1109,11 @@ test('collaborators co-edit one Yjs document that materializes into the note', a
   await shareNote(owner, note.id, [{ user_id: 2, role: 'editor' }]);
   const a = await collabClient(owner, note.id); const b = await collabClient(host(2), note.id);
   assert.equal(a.text(), 'Suica'); assert.equal(b.text(), 'Suica');
-  assert.deepEqual(a.joined.me, { name: 'Tangerine', color: a.joined.me.color });
+  assert.deepEqual(a.joined.me, { name: 'Avery', color: a.joined.me.color });
   a.doc.getText('content').insert(0, 'Buy '); b.doc.getText('content').insert(5, ' today');
   await a.sync({ anchor: 'a' }); await b.sync({ anchor: 'b' }); const seen = await a.sync();
   assert.equal(a.text(), 'Buy Suica today'); assert.equal(b.text(), 'Buy Suica today');
-  assert.deepEqual(seen.presence.map((person) => [person.user_id, person.name, person.cursor]), [[2, 'sherwin', { anchor: 'b' }]]);
+  assert.deepEqual(seen.presence.map((person) => [person.user_id, person.name, person.cursor]), [[2, 'robin', { anchor: 'b' }]]);
   const stored = (await owner.request('GET', '/note', {}, { id: note.id })).data;
   assert.equal(stored.content, 'Buy Suica today'); assert.ok(stored.version > note.version);
   // Properties merge per property; a later plain save reaches open sessions as one more update.
@@ -845,15 +1171,31 @@ test('collaboration compacts history and catches up clients that fell behind', a
   await late.sync(); assert.equal(late.text(), a.text()); assert.equal(late.text().length, 120);
 });
 
-test('note icons accept emoji or small raster images, persist through saves, collab and snapshots', async (t) => {
-  const { owner } = await setup(t);
+test('icons accept emoji or small raster images, and persist through saves, collab and snapshots', async (t) => {
+  const { owner, host } = await setup(t);
   const png = `data:image/png;base64,${Buffer.from('png-bytes').toString('base64')}`;
   const note = await create(owner, { icon: '🚃' });
   assert.equal(note.icon, '🚃');
   const save = (fields) => owner.request('POST', '/save', { title: 'T', content: '', ...fields });
-  for (const icon of ['data:image/svg+xml;base64,PHN2Zz4=', `data:image/png;base64,${'A'.repeat(150001)}`, '<img>', 'x'.repeat(17)]) {
-    assert.equal((await save({ icon })).status, 400, icon.slice(0, 30));
+  // Each way of writing a folder's icon, in the library and in a trip, takes what a note does and keeps an image whole.
+  const library = (fields, h = owner) => h.request('POST', '/folder', { visibility: 'private', ...fields });
+  const trip = (fields, h = owner) => h.request('POST', '/trip', { trip_id: 10, ...fields });
+  const mine = (await library({ action: 'create', name: 'Mine' })).data; const theirs = (await trip({ action: 'folder_create',
+    name: 'Trip' })).data;
+  const writers = { save, 'library create': (fields) => library({ action: 'create', name: 'New', ...fields }),
+    'library icon': (fields) => library({ action: 'icon', folder_id: mine.id, ...fields }),
+    'trip create': (fields) => trip({ action: 'folder_create', name: 'New', ...fields }),
+    'trip icon': (fields) => trip({ action: 'folder_icon', folder_id: theirs.id, ...fields }) };
+  for (const [name, write] of Object.entries(writers)) {
+    for (const icon of ['data:image/svg+xml;base64,PHN2Zz4=', 'data:image/png;base64,<b>', `data:image/png;base64,${'A'.repeat(150001)}`,
+      '<img>', 'x'.repeat(17), 7]) assert.equal((await write({ icon })).status, 400, `${name} ${String(icon).slice(0, 30)}`);
+    assert.equal((await write({ icon: png })).data.icon, png, name);
   }
+  assert.equal((await host(2).request('POST', '/trip', { action: 'folders', trip_id: 10 })).data.find((folder) =>
+    folder.id === theirs.id).icon, png);
+  assert.equal((await library({ action: 'icon', folder_id: mine.id, icon: null })).data.icon, null);
+  await library({ action: 'bulk_roles', folder_id: mine.id, changes: [{ user_id: 2, role: 'viewer' }] });
+  assert.ok([403, 404].includes((await library({ action: 'icon', folder_id: mine.id, icon: png }, host(2))).status));
   const kept = (await owner.request('POST', '/save', { id: note.id, version: note.version, title: 'Kept', content: '' })).data;
   assert.equal(kept.icon, '🚃');
   const image = (await owner.request('POST', '/save', { id: kept.id, version: kept.version, title: 'Kept', content: '', icon: png })).data;
@@ -981,6 +1323,146 @@ test('trip access, source ownership, day membership and edit permission are enfo
     folder_id: folder.id })).status, 403);
 });
 
+// What each person has in the library: the owner a private note, robin one shared with the owner alone, one kept to themselves
+// and one public.
+async function libraries(t) {
+  const { owner, host, db } = await setup(t); const member = host(2);
+  const mine = await create(owner, { title: 'Mine', icon: `data:image/png;base64,${png}` });
+  const folder = (await member.request('POST', '/folder', { action: 'create', name: 'Secret plans' })).data;
+  const shared = await create(member, { title: 'Shared', folder_id: folder.id });
+  await shareNote(member, shared.id, [{ user_id: 1, role: 'viewer' }]);
+  const hidden = await create(member, { title: 'Hidden' }); const open = await create(member, { title: 'Open', visibility: 'public' });
+  const find = (h, q = '', trip = 10) => h.request('GET', '/trip-library', {}, { trip_id: trip, q });
+  const add = (h, notes, fields = {}) => h.request('POST', '/trip-add', { trip_id: 10,
+    notes: notes.map(([note, mode]) => ({ note_id: note.id, mode })), ...fields });
+  return { owner, member, host, db, mine, shared, hidden, open, find, add };
+}
+
+test('a trip’s editor chooses among their notes and, when searching, public ones', async (t) => {
+  const { owner, member, find, mine, shared, open, add } = await libraries(t);
+  const listed = (await find(owner)).data;
+  assert.deepEqual(listed.notes.map(({ title }) => title).sort(), ['Mine', 'Shared']);
+  // An image icon and the name of a folder the reader cannot open stay out.
+  assert.deepEqual(listed.notes.find((note) => note.id === mine.id), { id: mine.id, title: 'Mine', icon: null, path: '', private: true,
+    snapshot_only: false, in_trip: null });
+  assert.deepEqual(listed.notes.find((note) => note.id === shared.id), { id: shared.id, title: 'Shared', icon: null, path: '',
+    private: true, snapshot_only: true, in_trip: null });
+  assert.equal((await find(member)).data.notes.find((note) => note.id === shared.id).path, 'Secret plans');
+  const suggested = async (h) => (await h.request('GET', '/link-targets', {}, { q: 'Shared' })).data.notes.map(({ path }) => path);
+  assert.deepEqual([await suggested(owner), await suggested(member)], [[''], ['Secret plans']]);
+  assert.deepEqual((await find(owner, 'open')).data.notes.map(({ id, private: own, snapshot_only: copy }) => [id, own, copy]),
+    [[open.id, false, false]]);
+  assert.deepEqual((await find(owner, 'hidden')).data.notes, []);
+  await add(owner, [[mine, 'live'], [shared, 'snapshot']]); await unlink(owner, shared.id);
+  assert.deepEqual(Object.fromEntries((await find(owner)).data.notes.map((note) => [note.title, note.in_trip])),
+    { Mine: 'linked', Shared: 'deleted' });
+});
+
+test('adding several notes checks each again and says why any stayed out', async (t) => {
+  const { owner, member, db, mine, shared, hidden, open, add } = await libraries(t);
+  const folder = (await owner.request('POST', '/trip', { action: 'folder_create', trip_id: 10, name: 'Transport' })).data;
+  const gone = await create(owner, { title: 'Gone' }); await link(owner, gone); await unlink(owner, gone.id);
+  const reasons = ({ data }) => data.failed.map((item) => [item.note_id, item.status]);
+  const first = await add(owner, [[mine, 'live'], [hidden, 'snapshot'], [shared, 'live'], [gone, 'live'], [open, 'live']],
+    { trip_folder_id: folder.id });
+  assert.deepEqual(first.data.added, [mine.id, open.id]);
+  assert.deepEqual(reasons(first), [[hidden.id, 404], [shared.id, 403], [gone.id, 409]]);
+  assert.match(first.data.failed[2].template, /Recently deleted/);
+  const again = await add(owner, [[mine, 'snapshot'], [shared, 'snapshot']], { trip_folder_id: folder.id });
+  assert.deepEqual([again.data.added, reasons(again)], [[shared.id], [[mine.id, 409]]]);
+  assert.deepEqual((await readTrip(member)).data.notes.map((note) => [note.title, note.mode, note.folder_id]).sort(),
+    [['Mine', 'live', folder.id], ['Open', 'live', folder.id], ['Shared', 'snapshot', folder.id]]);
+  // A crash on one note is that note's failure, and leaves nothing of it behind.
+  const late = await create(owner, { title: 'Late' }); owner.ctx.db.failTxAt = 1;
+  assert.deepEqual(reasons(await add(owner, [[late, 'snapshot']])), [[late.id, 500]]); owner.ctx.db.failTxAt = 0;
+  assert.equal(count(db, 'trip_note_snapshots', 'note_id = ?', late.id), 0);
+  assert.equal((await add(owner, [])).status, 400);
+  assert.equal((await add(owner, [[late, 'copy']])).status, 400);
+  assert.equal((await add(owner, Array.from({ length: 11 }, () => [late, 'live']))).status, 400);
+});
+
+test('only a trip’s editor adds from the library, as the person signed in', async (t) => {
+  const { owner, member, host, db, mine, find, add } = await libraries(t);
+  const readOnly = host(2, { trips: { 10: { members: [1, 2], data: { id: 10, user_id: 1 }, canEditTrip: false } } });
+  for (const [name, h] of Object.entries({ outsider: host(3), 'read-only member': readOnly })) {
+    assert.equal((await find(h)).status, 403, name); assert.equal((await add(h, [[mine, 'live']])).status, 403, name);
+  }
+  const named = await add(member, [[mine, 'snapshot']], { actor_id: 1, user_id: 1 });
+  assert.deepEqual([named.data.added, named.data.failed[0].status], [[], 404]);
+  // Another plugin reaches only the trip export, which has neither action; naming the owner there opens a page on their own
+  // screen and nothing more.
+  const forged = (action, h = member) => main.exports.trip({ action, trip_id: 10, actor_id: 1, q: '',
+    notes: [{ note_id: mine.id, mode: 'snapshot' }] }, h.ctx).then(outcome);
+  for (const action of ['trip_library', 'trip_add', 'library', 'link']) assert.equal((await forged(action)).status, 400, action);
+  assert.equal((await forged('begin_library', readOnly)).status, 403);
+  assert.deepEqual((await forged('begin_library')).data, { staged: true });
+  assert.equal((await member.request('POST', '/trip-intent', { action: 'take' })).data, null);
+  assert.deepEqual((await owner.request('POST', '/trip-intent', { action: 'take' })).data,
+    { tripId: 10, tripFolderId: null, title: 'Tokyo', wants: 'library' });
+  assert.equal((await owner.request('POST', '/trip', { action: 'begin_library', trip_id: 10 })).status, 400);
+  assert.equal(count(db, 'trip_note_links'), 0);
+});
+
+test('a trip page acts on a private note only for its confirmed owner', async (t) => {
+  const { owner, host, db } = await setup(t); const member = host(2); const outsider = host(3);
+  const call = (h, action, note, fields = {}) =>
+    main.exports.trip({ action, trip_id: 10, note_id: note?.id, ...fields }, h.ctx).then(outcome);
+  const take = (h) => h.request('POST', '/trip-intent', { action: 'take' }).then((result) => result.data);
+  const confirm = (h, action, note) => h.request('POST', '/trip', { action, trip_id: 10, note_id: note.id });
+  const isLive = (note) => count(db, 'trip_note_links', "note_id = ? AND mode = 'live' AND removed_at IS NULL", note.id) === 1;
+  const mine = await create(owner, { title: 'Mine' }); const theirs = await create(member, { title: 'Theirs' });
+  const open = await create(owner, { title: 'Open', visibility: 'public' });
+  await link(owner, mine); await link(member, theirs); await link(owner, open);
+
+  // A note chosen in the library to read on the trip's page waits for that page alone, once, and for the one who chose it.
+  await confirm(owner, 'open_note', mine); assert.equal(await take(owner), null);
+  const opened = async (actor_id) => (await call(owner, 'take_note', null, { actor_id })).data.note_id;
+  assert.deepEqual([await opened(2), await opened(1), await opened(1)], [null, mine.id, null]);
+  // Either request lapses after ten minutes, and a note is for the trip it was chosen for.
+  const lapse = () => db.prepare('UPDATE trip_note_intents SET created_at = ?').run(new Date(Date.now() - 11 * 60000).toISOString());
+  await confirm(owner, 'open_note', mine); lapse(); assert.equal(await opened(1), null);
+  await call(owner, 'begin_library', null, { actor_id: 1 }); lapse(); assert.equal(await take(owner), null);
+  await confirm(owner, 'open_note', mine);
+  assert.equal((await call(owner, 'take_note', null, { trip_id: 20, actor_id: 1 })).data.note_id, null);
+  assert.equal(await opened(1), mine.id);
+
+  // `snapshot_convert` and `deleted_recover` naming someone else change nothing: the one named is asked on their own page, and the
+  // one signed in is refused there.
+  for (const [action, ready] of [['snapshot_convert', async () => {}], ['deleted_recover', (note) => unlink(owner, note.id)]]) {
+    await ready(mine); const before = isLive(mine);
+    assert.deepEqual((await call(member, action, mine, { actor_id: 1 })).data, { staged: true }, action);
+    assert.deepEqual([isLive(mine), count(db, 'trip_note_snapshots')], [before, 0], action);
+    assert.equal(await take(member), null);
+    assert.deepEqual(await take(owner), { tripId: 10, tripFolderId: null, title: 'Tokyo', wants: action,
+      note: { id: mine.id, title: 'Mine' } });
+    assert.deepEqual((await call(member, action, mine, { actor_id: 2 })).data, { staged: true });
+    const { note, refused } = await take(member); assert.deepEqual([note, refused.status], [undefined, 403], action);
+    assert.equal((await confirm(member, action, mine)).status, 403, action);
+    // An owner of a trip is named by TREK, so nobody else's number helps them, and their own notes need no other page.
+    await ready(theirs); assert.equal((await call(owner, action, theirs, { actor_id: 2 })).status, 403, action);
+    assert.equal((await call(outsider, action, mine, { actor_id: 1 })).status, 403, action);
+    // Someone who owns no trip confirms in Fieldnotes; a public note needs nobody's rights.
+    assert.deepEqual((await call(member, action, theirs, { actor_id: 2 })).data, { staged: true });
+    assert.equal((await take(member)).note.title, 'Theirs');
+    if (action === 'deleted_recover') {
+      // One of several brought back at once waits nowhere, so nothing comes up when Fieldnotes is opened later.
+      const { data } = await call(member, action, theirs, { actor_id: 2, stage: false });
+      assert.deepEqual([data, await take(member), isLive(theirs)], [{ staged: false }, null, false]);
+      assert.equal((await confirm(member, action, theirs)).status, 200); assert.equal(isLive(theirs), true);
+      await ready(open); assert.equal((await call(member, action, open, { actor_id: 2 })).data.id, open.id);
+      assert.equal((await call(owner, action, mine, { actor_id: 1 })).data.id, mine.id);
+    }
+  }
+  // Which live notes can be frozen follows the same rule, so naming someone tells nothing about what they may read.
+  const offered = async (h, actor) => Object.fromEntries((await call(h, 'list', null, { actor_id: actor })).data.notes
+    .map((note) => [note.title, note.can_snapshot]));
+  assert.deepEqual(await offered(owner, 2), { Mine: true, Theirs: false, Open: true });
+  for (const actor of [1, 2]) assert.deepEqual(await offered(member, actor), { Mine: true, Theirs: true, Open: true });
+  for (const [h, note] of [[owner, mine], [member, open]])
+    assert.equal((await call(h, 'snapshot_convert', note, { actor_id: 1 })).data.mode, 'snapshot');
+  assert.equal((await confirm(member, 'snapshot_convert', theirs)).data.mode, 'snapshot');
+});
+
 test('trip-created notes persist their private source, live link and trip folder atomically', async (t) => {
   const { owner, host, db } = await setup(t);
   const folder = (await owner.request('POST', '/trip', { action: 'folder_create', trip_id: 10, name: 'Transport' })).data;
@@ -1022,7 +1504,7 @@ test('trip members discuss a note in threads; authors edit, editors moderate, un
     prefix: 'IC card\n', suffix: '' });
   assert.equal(opened.status, 200, JSON.stringify(opened));
   const [root] = opened.data;
-  assert.equal(root.author_id, 2); assert.equal(root.author.username, 'sherwin'); assert.equal(root.author.color, '#10b981');
+  assert.equal(root.author_id, 2); assert.equal(root.author.username, 'robin'); assert.equal(root.author.color, '#10b981');
   assert.equal(root.body, 'Is it still 500 yen?'); assert.equal(root.quote, 'Keep a spare.'); assert.equal(root.prefix, 'IC card\n');
   const replied = await comment(owner, { action: 'comment_add', parent_id: root.id, body: 'Yes.', quote: 'ignored' });
   const reply = replied.data[1];
@@ -1120,7 +1602,7 @@ test('a snapshot is co-edited and versioned on its own, apart from its original 
     note_id: note.id })).data;
   const history = await versions();
   assert.deepEqual(history.versions.map((item) => item.length), [15]);
-  assert.deepEqual(history.current.editors, [{ id: 1, name: 'Tangerine' }]);
+  assert.deepEqual(history.current.editors, [{ id: 1, name: 'Avery' }]);
   assert.deepEqual((await owner.request('GET', '/history', {}, { note_id: note.id })).data.versions, []);
   assert.equal((await readOnly.request('POST', '/trip', { action: 'snapshot_history', trip_id: 10, note_id: note.id })).status, 403);
   const kept = await owner.request('POST', '/trip', { action: 'snapshot_version', trip_id: 10, note_id: note.id,
@@ -1161,6 +1643,54 @@ test('a snapshot copies an image in as it is typed, and an earlier version still
   db.prepare("DELETE FROM note_versions WHERE note_id LIKE 'trip:%'").run();
   await collabClient(owner, note.id, 10);
   assert.deepEqual(copies(), [second]);
+});
+
+test('a snapshot saves without waiting for a website, whose picture is copied once shown', { timeout: 5000 }, async (t) => {
+  const { owner, host, db } = await setup(t); const note = await create(owner); await link(owner, note, 10, 'snapshot');
+  const slow = 'https://slow.example.test/a.png'; const quick = 'https://quick.example.test/b.png'; const waits = [];
+  t.mock.method(AbortSignal, 'timeout', () => { const giveUp = new AbortController(); waits.push(giveUp); return giveUp.signal; });
+  const requests = internet(t, { answer: (url) => url === quick ? [200, { 'content-type': 'image/png' }, PNG] : [] });
+  const a = await collabClient(owner, note.id, 10); a.doc.getText('content').insert(0, `![s](${slow})![q](${quick})`);
+  assert.equal((await a.sync()).status, 200); assert.equal(requests.length, 0);
+  const copies = () => db.prepare('SELECT source FROM snapshot_assets').all().map((row) => row.source); assert.deepEqual(copies(), []);
+  const show = () => host(2).request('POST', '/trip', { action: 'assets', trip_id: 10, note_id: note.id, sources: [slow, quick] });
+  const shown = show(); while (requests.length < 2) await new Promise((resolve) => setImmediate(resolve));
+  waits.forEach((giveUp) => giveUp.abort(new Error('Too slow')));
+  assert.deepEqual((await shown).data.images.map((image) => image.status ?? 'shown'), [502, 'shown']); assert.deepEqual(copies(), [quick]);
+  // A copy is never fetched again, and a note that is not a snapshot there gets none.
+  waits.length = 0; const second = show(); while (!waits.length) await new Promise((resolve) => setImmediate(resolve));
+  waits.forEach((giveUp) => giveUp.abort(new Error('Too slow'))); await second;
+  assert.deepEqual(requests.map(({ url }) => url), [slow, quick, slow]);
+  const live = await create(owner, { content: `![q](${quick})` }); await link(owner, live);
+  const seen = await owner.request('POST', '/trip', { action: 'assets', trip_id: 10, note_id: live.id, sources: [quick] });
+  assert.ok(seen.data.images[0].data_url);
+  assert.deepEqual(copies(), [quick]);
+});
+
+test('however many notes and pictures are copied, slow websites share one time limit', { timeout: 5000 }, async (t) => {
+  const { owner, db } = await setup(t); const { timeout } = AbortSignal; const limits = [];
+  t.mock.method(AbortSignal, 'timeout', (ms) => { limits.push(ms); return timeout.call(AbortSignal, 30); });
+  let answering = false; internet(t, { answer: () => (answering ? [200, { 'content-type': 'image/png' }, PNG] : null) });
+  const { source: uploaded } = (await upload(owner)).data;
+  const sources = Array.from({ length: assetBatch + 1 }, (_, at) => `https://slow.example.test/${at}.png`);
+  const content = `![x](${uploaded})${sources.map((source) => `![x](${source})`).join('')}`;
+  const [first, second, live] = await Promise.all([1, 2, 3].map(() => create(owner, { content }))); await link(owner, live);
+  const snapshot = (action, fields) => owner.request('POST', '/trip', { action, trip_id: 10, ...fields });
+  const copied = (note) => db.prepare('SELECT source FROM snapshot_assets WHERE note_id = ?').all(note.id).map((row) => row.source);
+  const once = async (run) => { limits.length = 0; const { status, data } = await run(); assert.equal(status, 200, JSON.stringify(data));
+    // TREK's page waits 8 s for an answer.
+    assert.equal(limits.length, 1); assert.ok(limits[0] < 8000); return data; };
+  const added = await once(() => owner.request('POST', '/trip-add', { trip_id: 10,
+    notes: [first, second].map((note) => ({ note_id: note.id, mode: 'snapshot' })) }));
+  assert.deepEqual([added.added, added.failed], [[first.id, second.id], []]);
+  const { version } = await once(() => snapshot('snapshot_convert', { note_id: live.id }));
+  const emptied = await snapshot('snapshot_save', { note_id: live.id, version, title: 'Kept', content: '' });
+  const { versions } = (await snapshot('snapshot_history', { note_id: live.id })).data;
+  await once(() => snapshot('snapshot_restore', { note_id: live.id, version: emptied.data.version, version_id: versions[0].id }));
+  // What Fieldnotes holds itself is copied all the same; the rest is once the trip shows it.
+  for (const note of [first, second, live]) assert.deepEqual(copied(note), [uploaded]);
+  answering = true; await snapshot('assets', { note_id: second.id, sources: sources.slice(0, assetBatch) });
+  assert.equal(copied(second).length, assetBatch + 1);
 });
 
 test('live references turn into snapshots only for people who could import one', async (t) => {
@@ -1243,6 +1773,26 @@ test('user erasure removes owned and user-created trip snapshots, links and asse
   assert.equal(count(db, 'trip_note_snapshots'), 0);
 });
 
+test('the default sites cover what their links are read from, for the server alone', () => {
+  assert.deepEqual(manifest.permissions.filter((name) => name.startsWith('http:outbound:')),
+    manifest.egress.map((host) => `http:outbound:${host}`));
+  for (const host of manifest.egress) { assert.match(host, TREK_HOST); assert.equal(allowance(host.replace('*', 'www')), host); }
+  // Where a title, cover or icon of each came from when tried.
+  for (const host of ['www.youtube.com', 'i.ytimg.com', 'vimeo.com', 'i.vimeocdn.com', 'v.douyin.com', 'open.douyin.com',
+    'vm.tiktok.com', 'www.tiktok.com', 'p19-common-sign.tiktokcdn.com', 'zh.wikipedia.org',
+    'upload.wikimedia.org', 'thumb.wikimedia.org', 'github.com', 'gist.github.com', 'opengraph.githubassets.com',
+    'avatars.githubusercontent.com', 'raw.githubusercontent.com'])
+    assert.ok(manifest.egress.some((allowed) => `.${host}`.endsWith(allowed.slice(1))), host);
+  // The page as it ships.
+  const client = path.join(__dirname, '../../client'); const page = fs.readFileSync(path.join(client, 'index.html'), 'utf8');
+  assert.match(page, /<head>(?:(?!<script|<link)[^])*Content-Security-Policy" content="connect-src 'none'"/);
+  // Its files are asked for under their content, so a browser that kept an earlier version's never shows it.
+  const hash = createHash('sha256');
+  for (const file of ['app.js', 'app.css', 'pdf.js']) hash.update(fs.readFileSync(path.join(client, file)));
+  const version = hash.digest('hex').slice(0, 10);
+  assert.deepEqual(page.match(/(?<=(?:src|href)=")[^"]+/g), [`./app.css?v=${version}`, `./app.js?v=${version}`]);
+});
+
 test('companion calls declared dependency export, not a private or impersonated route', async (t) => {
   const { owner, host } = await setup(t); const note = await create(owner); await link(owner, note);
   const target = host(2);
@@ -1253,7 +1803,7 @@ test('companion calls declared dependency export, not a private or impersonated 
   const begin = await dependent.run(companion).route({ method: 'POST', path: '/trip' }, { body: { action: 'begin_note', trip_id: 10 } });
   assert.equal(outcome(begin).status, 200);
   const intent = await target.request('POST', '/trip-intent', { action: 'take' });
-  assert.deepEqual(intent.data, { tripId: 10, tripFolderId: null, title: 'Japan' });
+  assert.deepEqual(intent.data, { tripId: 10, tripFolderId: null, title: 'Tokyo' });
   assert.equal((await target.request('POST', '/trip-intent', { action: 'take' })).data, null);
   assert.equal((await target.request('POST', '/trip', { action: 'begin_note', trip_id: 10, actor_id: 1 })).status, 400);
   const forbidden = await main.exports.trip({ action: 'list', trip_id: 20, user_id: 1 }, target.ctx);
@@ -1302,10 +1852,27 @@ test('id links survive a rename, while a hand-typed title link follows the title
   assert.deepEqual((await mentions()).map((item) => [item.id, item.snippet]).sort(),
     [[byId.id, 'Walk to Kyoto early'], [byTitle.id, 'See Kyoto for shoes.']].sort());
   assert.equal((await owner.request('POST', '/save', { ...kyoto, title: 'Kyoto in autumn' })).status, 200);
-  assert.deepEqual((await owner.request('GET', '/reference', {}, { ref: kyoto.id })).data,
-    { reference: kyoto.id, id: kyoto.id, title: 'Kyoto in autumn' });
-  assert.equal((await owner.request('GET', '/reference', {}, { ref: 'Kyoto' })).data.unavailable, true);
+  assert.deepEqual(await resolve(owner, kyoto.id), { reference: kyoto.id, id: kyoto.id, title: 'Kyoto in autumn' });
+  assert.equal((await resolve(owner, 'Kyoto')).unavailable, true);
   assert.deepEqual((await mentions()).map((item) => [item.id, item.snippet]), [[byId.id, 'Walk to Kyoto in autumn early']]);
+});
+
+test('note links resolve in one go', async (t) => {
+  const { owner } = await setup(t);
+  const folder = async (fields) => (await owner.request('POST', '/folder', { action: 'create', ...fields })).data.id;
+  const trips = await folder({ name: 'Trips', parent_id: await folder({ name: 'Asia' }) });
+  const notes = []; for (let at = 0; at < 40; at += 1) notes.push(await create(owner, { title: `Stop ${at}`, folder_id: trips }));
+  const ask = (refs, embeds = []) => owner.request('POST', '/references', { refs, embeds });
+  const cost = async (run) => { const before = owner.ctx.db.calls; await run(); return owner.ctx.db.calls - before; };
+  assert.equal(await cost(() => ask(notes.map(({ id }) => id))), await cost(() => ask([notes[0].id])));
+  // By id, title or whole path, each in its place; what leads nowhere, however long, spoils none of the others.
+  const { references, rest } = (await ask([notes[7].id, 'Stop 8', 'Asia/Trips/Stop 9', 'Trips/Stop 9', 'x'.repeat(400)])).data;
+  assert.deepEqual([references.map(({ title }) => title), rest], [['Stop 7', 'Stop 8', 'Stop 9', undefined, undefined], []]);
+  // Embedded text past what one answer holds is left for the next.
+  await owner.request('POST', '/save', { ...notes[0], content: 'x'.repeat(200_000) }); const big = Array(30).fill(notes[0].id);
+  const first = (await ask(big, [notes[0].id])).data;
+  assert.equal(first.references.length + first.rest.length, 30); assert.ok(first.rest.length);
+  for (const refs of [[], Array(101).fill('x'), [1], undefined]) assert.equal((await ask(refs)).status, 400);
 });
 
 test('link suggestions and backlinks only reach notes the reader may open', async (t) => {
@@ -1336,8 +1903,11 @@ test('on a trip, links resolve, suggest and point back only among the trip’s n
   await link(owner, kyoto); await link(owner, tokyo, 10, 'snapshot');
   const member = host(2);
   const trip = (action, fields) => member.request('POST', '/trip', { action, trip_id: 10, ...fields });
+  const { references } = (await trip('reference', { refs: [kyoto.id, 'Osaka food', 'Tokyo transit'], embeds: [kyoto.id] })).data;
+  assert.deepEqual(references.map(({ title, content, unavailable }) => [title, content, unavailable]),
+    [['Kyoto in autumn', kyoto.content, undefined], [undefined, undefined, true], ['Tokyo transit', undefined, undefined]]);
+  // A trip page from before 0.3.6 asks for one at a time.
   assert.equal((await trip('reference', { ref: kyoto.id })).data.title, 'Kyoto in autumn');
-  assert.equal((await trip('reference', { ref: 'Osaka food' })).data.unavailable, true);
   assert.deepEqual((await trip('link_targets', { q: '', exclude: tokyo.id })).data.notes.map((item) => item.title), ['Kyoto in autumn']);
   assert.deepEqual((await trip('backlinks', { note_id: kyoto.id })).data.notes.map((item) => item.id), [tokyo.id]);
   assert.equal((await host(3).request('POST', '/trip', { action: 'backlinks', trip_id: 10, note_id: kyoto.id })).status, 403);
@@ -1353,7 +1923,7 @@ test('a link reports who cannot open its note, and only that note’s owner can 
   const [gap] = await access();
   assert.deepEqual({ target: gap.target.title, people: gap.people.map((person) => [person.user.id, person.grantable]),
     trips: gap.trips, hidden: gap.hidden_trips, public: gap.public, share: gap.can_share },
-  { target: 'Entry checklist', people: [[2, true]], trips: [{ id: 30, title: 'Taiwan' }], hidden: 0, public: false, share: true });
+  { target: 'Entry checklist', people: [[2, true]], trips: [{ id: 30, title: 'Taipei' }], hidden: 0, public: false, share: true });
   const restricted = async () => (await owner.request('GET', '/link-targets', {}, { q: 'entry', exclude: source.id }))
     .data.notes[0].restricted;
   assert.equal(await restricted(), true);
@@ -1419,9 +1989,9 @@ test('a link may point at a heading, and an embed brings the text only of a note
   const targets = (await owner.request('GET', '/link-targets', {}, { q: 'kyo', headings: '1' })).data.notes;
   assert.deepEqual(targets[0].headings, ['Kyoto', 'Getting there', 'Food']);
   assert.equal((await owner.request('GET', '/link-targets', {}, { q: 'kyo' })).data.notes[0].headings, undefined);
-  assert.equal((await owner.request('GET', '/reference', {}, { ref: kyoto.id, embed: '1' })).data.content, kyoto.content);
-  assert.equal((await owner.request('GET', '/reference', {}, { ref: kyoto.id })).data.content, undefined);
-  assert.deepEqual((await host(2).request('GET', '/reference', {}, { ref: kyoto.id, embed: '1' })).data,
+  assert.equal((await resolve(owner, kyoto.id, true)).content, kyoto.content);
+  assert.equal((await resolve(owner, kyoto.id)).content, undefined);
+  assert.deepEqual(await resolve(host(2), kyoto.id, true),
     { reference: kyoto.id, unavailable: true });
   const [backlink] = (await owner.request('GET', '/backlinks', {}, { note_id: kyoto.id })).data.notes;
   assert.deepEqual([backlink.id, backlink.snippet], [plan.id, 'See Kyoto › Getting there.']);
@@ -1468,7 +2038,7 @@ test('version history keeps the note as it stood before each stretch of editing,
   age(30); await save('Third draft.');
   let history = await versions();
   assert.equal(history.versions.length, 1);
-  assert.deepEqual(history.versions[0].editors, [{ id: 1, name: 'Tangerine' }]);
+  assert.deepEqual(history.versions[0].editors, [{ id: 1, name: 'Avery' }]);
   const kept = (await owner.request('GET', '/version', {}, { note_id: note.id, id: history.versions[0].id })).data;
   assert.equal(kept.content, 'Second draft.');
   // Co-editing counts the same way: the first change after a quiet spell keeps what came before.
@@ -1478,7 +2048,7 @@ test('version history keeps the note as it stood before each stretch of editing,
   b.doc.getText('content').insert(0, 'Edited. '); assert.equal((await b.sync()).status, 200);
   history = await versions();
   assert.deepEqual(history.versions.map((item) => item.length), [12, 13]);
-  assert.deepEqual(history.current.editors, [{ id: 2, name: 'sherwin' }]);
+  assert.deepEqual(history.current.editors, [{ id: 2, name: 'robin' }]);
   assert.equal((await host(3).request('GET', '/history', {}, { note_id: note.id })).status, 403);
   assert.equal((await host(3).request('GET', '/version', {}, { note_id: note.id, id: kept.id })).status, 403);
   const current = (await owner.request('GET', '/note', {}, { id: note.id })).data;
@@ -1493,6 +2063,8 @@ test('version history keeps the note as it stood before each stretch of editing,
 });
 
 test('history thins out with age, and an image a kept version shows stays readable from it', async (t) => {
+  // Versions thin out by UTC day and week, so the time is a Wednesday noon.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-18T12:00:00Z') });
   const { owner, db } = await setup(t);
   const note = await create(owner, { content: 'Now.' });
   const insert = db.prepare(`INSERT INTO note_versions (id, note_id, edited_at, editors, title, icon, properties, content)

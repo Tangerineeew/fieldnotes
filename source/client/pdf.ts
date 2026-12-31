@@ -16,11 +16,13 @@ let text: PdfText = { onePage: '1 page', previous: 'Previous Page', next: 'Next 
 export const setPdfText = (next: PdfText) => { text = next; };
 export const isPdf = (source?: string) => Boolean(source?.startsWith('data:application/pdf'));
 
+// The version the page asked for this script under (see build.cjs), which pdf.js is asked for under too.
+const version = (globalThis.document?.currentScript as HTMLScriptElement | null)?.src.replace(/^[^?]*/, '') ?? '';
 let engine: Promise<Engine> | null = null;
 function loadEngine() {
   engine ??= new Promise<Engine>((resolve, reject) => {
     const script = document.createElement('script');
-    script.src = 'pdf.js';
+    script.src = `pdf.js${version}`;
     script.onload = () => resolve((window as { fieldnotesPdf?: Engine }).fieldnotesPdf!);
     script.onerror = () => { engine = null; reject(new Error('pdf.js did not load')); };
     document.head.append(script);

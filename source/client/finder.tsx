@@ -62,8 +62,7 @@ export type FinderIndex<F extends FinderFolder, N extends FinderNote> = ReturnTy
 
 // A row's name, isolated for right-to-left text and shown whole on hover when the column cuts it short.
 export const rowName = (name: string) => <span className="fn-finder-name" title={name}><bdi>{name}</bdi></span>;
-const folderGlyph = (folder: FinderFolder) => folder.icon
-  ? <span className="fn-finder-glyph" aria-hidden="true">{folder.icon}</span> : <Icon name="folder" />;
+export const folderGlyph = ({ icon }: { icon?: string | null }) => icon ? <NoteIcon icon={icon} /> : <Icon name="folder" />;
 export const noteGlyph = ({ icon }: { icon?: string | null }, className?: string) => icon
   ? <NoteIcon icon={icon} className={className} /> : <Icon name="note" />;
 
@@ -348,8 +347,10 @@ export function FinderMini<F extends FinderFolder, N extends FinderNote>({ index
   index: FinderIndex<F, N>; currentId: string | null; currentFolder: string | null; rootLabel: string; onOpen: (note: N) => void;
   t: Translate;
 }) {
-  const [place, setPlace] = useState<string | null>(currentFolder);
-  useEffect(() => { setPlace(currentFolder); }, [currentId]);
+  // Kept with the note it was chosen beside: an effect moving it for another note could also undo a tap made before it ran.
+  const [chosen, setChosen] = useState<{ beside: string | null; place: string | null } | null>(null);
+  const place = chosen?.beside === currentId ? chosen.place : currentFolder;
+  const setPlace = (folderId: string | null) => setChosen({ beside: currentId, place: folderId });
   const folders = index.folders(place); const notes = index.notes(place);
   return <div className="fn-mini-finder">
     <PlaceBar index={index} place={place} rootLabel={rootLabel} onPlace={setPlace} t={t} />

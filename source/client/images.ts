@@ -53,7 +53,5 @@ export async function uploadAttachment(invoke: Invoke, file: File): Promise<Uplo
   return { source, dataUrl, alt: (pdf ? file.name : file.name.replace(/\.[^.]+$/, '')).replace(/[[\]\n]/g, ' ').trim() || 'image' };
 }
 
-// The name main.tsx still imports; it goes once main.tsx imports `uploadAttachment`.
-
 export const attachmentFiles = (items: FileList | null | undefined) => Array.from(items || [])
   .filter((file) => file.type.startsWith('image/') || file.type === 'application/pdf');

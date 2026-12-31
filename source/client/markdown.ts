@@ -1,17 +1,22 @@
 import DOMPurify from 'dompurify';
-import { marked } from 'marked';
+import { marked, Tokenizer } from 'marked';
+import { blockedNotice } from './blocked';
+import { bareAddress, mountLinks, type LinkPreview } from './links';
 import { isPdf, pdfView } from './pdf';
 import {
   escapeHtml, isTrekTarget, mountTrekChips, trekCardHtml, trekChipHtml, trekGroupHtml, trekRef, type TrekObject
 } from './trek-objects';
+import { imagePattern, linkPattern, wikilinkPattern } from '../shared/links.cjs';
 
 export type ImageSources = Record<string, string>;
 // A resolved link, or one the reader cannot open; a target missing from the map has not been resolved yet.
 // `content` comes with a note that is embedded (`![[note]]`), so the page can show it in place.
-// A trip item (`trek:place/12`) carries its card instead, or null once the trip no longer has it.
+// A trip item (`trek:place/12`) carries its card instead, or null once the trip no longer has it, and a web address what is
+// known of its page.
 export type ReferenceLink = { id: string; title: string; content?: string; unavailable?: false }
   | { id?: undefined; title?: undefined; content?: undefined; unavailable: true }
-  | { id?: undefined; title?: undefined; content?: undefined; unavailable?: undefined; trek: TrekObject | null };
+  | { id?: undefined; title?: undefined; content?: undefined; unavailable?: undefined; trek: TrekObject | null }
+  | { id?: undefined; title?: undefined; content?: undefined; unavailable?: undefined; preview: LinkPreview };
 export type ReferenceLinks = Record<string, ReferenceLink>;
 // How a link the reader cannot open reads: one wording for "no access" and "deleted", so it never confirms the note exists.
 // `callouts` names a callout written without a title, by its kind.
@@ -22,13 +27,14 @@ const UNAVAILABLE_LINK = '#fieldnotes-unavailable';
 // A link to a heading of the note it sits in; the page scrolls instead of opening anything.
 export const HEADING_LINK = '#fieldnotes-heading:';
 
-const IMAGE_PATTERN = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+["'][^)]*["'])?\)/g;
 const PLACEHOLDER_IMAGE = 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=';
 // An image source that failed to resolve maps to this prefix plus a readable reason instead of a data URL.
 export const IMAGE_ERROR = 'error:';
+// One from a site not allowed yet maps to this and the site.
+export const IMAGE_BLOCKED = 'blocked:';
 // `[[target]]` or `[[target|label]]`; the editor writes a note id as the target, so a renamed note keeps its links.
 // The target may end in `#heading`, and an empty note before it means the note the link sits in.
-export const REFERENCE_PATTERN = /\[\[([^\]|\n]+)(?:\|([^\]\n]*))?\]\]/g;
+export const REFERENCE_PATTERN = wikilinkPattern;
 // `![[target]]` alone on its line shows that note, or one section of it, in place.
 const EMBED_PATTERN = /^!\[\[([^\]|\n]+)(?:\|([^\]\n]*))?\]\][ \t]*$/gm;
 export const isNoteId = (target: string) => /^[0-9a-f-]{36}$/i.test(target);
@@ -67,8 +73,13 @@ function callouts(html: string, text: LinkText) {
   });
 }
 
+// A bare address ends where the editor ends it.
+marked.use({ tokenizer: { url(src) {
+  return /^(?:https?:\/\/|www\.)/i.test(src) ? Tokenizer.prototype.url.call(this, bareAddress(src)) : false;
+} } });
+
 // Escapes what would end or restyle Markdown link text, so a title such as "A [draft]" renders literally.
-const linkText = (value: string) => value.replace(/[\\[\]*_`<>]/g, (char) => `\\${char}`);
+export const linkText = (value: string) => value.replace(/[\\[\]*_`<>~]/g, (char) => `\\${char}`);
 const SAFE_URI_REGEXP = /^(?:https?:\/\/|mailto:|fieldnotes:\/\/note\/[0-9a-f-]{36}|\/|#|data:image\/(?:gif|jpeg|png|webp|avif);base64,)/i;
 // How a table cell spans and aligns, in HTML and in what `:-:` renders to.
 const CELL_ATTRIBUTES = ['colspan', 'rowspan', 'align'];
@@ -76,7 +87,7 @@ export const noteHref = (id: string, heading: string) => `fieldnotes://note/${id
 
 export function imageSourcesInMarkdown(source: string): string[] {
   const sources = new Set<string>();
-  for (const match of source.matchAll(IMAGE_PATTERN)) sources.add(match[2]);
+  for (const match of source.matchAll(imagePattern)) sources.add(match[2]);
   return [...sources];
 }
 
@@ -91,8 +102,14 @@ function linkedNotes(source: string, pattern: RegExp): string[] {
 export const referenceSourcesInMarkdown = (source: string) => linkedNotes(source, REFERENCE_PATTERN);
 export const embedSourcesInMarkdown = (source: string) => linkedNotes(source, EMBED_PATTERN);
 
+// A heading may be closed by a run of `#` after a space, which is no part of its text.
+function openHeading(text: string) {
+  const ended = text.trimEnd(); let at = ended.length;
+  while (ended[at - 1] === '#') at -= 1;
+  return at < ended.length && /\s/.test(ended[at - 1] ?? '') ? ended.slice(0, at) : ended;
+}
 // Heading text as a reader sees it: no `#` marks, no inline Markdown, compared without case.
-const headingKey = (text: string) => text.replace(/\s+#+\s*$/, '').replace(/[*_`~]/g, '').trim().toLocaleLowerCase();
+const headingKey = (text: string) => openHeading(text).replace(/[*_`~]/g, '').trim().toLocaleLowerCase();
 const HEADING_LINE = /^(#{1,6})\s+(.+)$/;
 export type Heading = { level: number; text: string };
 // Each heading line outside code blocks, by its index among `lines`.
@@ -106,15 +123,16 @@ function* headingLines(lines: string[]) {
 }
 // Headings as written; the outline shows them without their inline Markdown.
 export const outlineOf = (content: string): Heading[] => [...headingLines(content.split('\n'))]
-  .map(({ level, text }) => ({ level, text: text.replace(/\s+#+\s*$/, '').trim() }));
+  .map(({ level, text }) => ({ level, text: openHeading(text).trim() }));
 // The line a heading is on, counted from 0, or -1 when the text has no such heading.
 export const headingLineOf = (content: string, heading: string) =>
   [...headingLines(content.split('\n'))].find((found) => sameHeading(found.text, heading))?.index ?? -1;
 export const headingsIn = (content: string) => outlineOf(content).map((heading) => heading.text);
+const ANY_WIKILINK = new RegExp(`!?${wikilinkPattern.source}`, 'g');
 // A heading as it reads: links show their text, emphasis and code marks drop away.
 export const plainHeading = (text: string) => text
-  .replace(/!?\[\[([^\]|]+)(?:\|([^\]]*))?\]\]/g, (_match, target: string, label?: string) => label?.trim() || target)
-  .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`~]/g, '').trim();
+  .replace(ANY_WIKILINK, (_match, target: string, label?: string) => label?.trim() || target)
+  .replace(linkPattern, '$1').replace(/[*_`~]/g, '').trim();
 export const sameHeading = (a: string, b: string) => headingKey(a) === headingKey(b);
 // From the heading to the next one of the same or a higher level; null when the note no longer has it.
 function sectionOf(content: string, heading: string): string | null {
@@ -150,13 +168,14 @@ export function materializeReferences(source: string, references: ReferenceLinks
   });
 }
 
-// A PDF stands in the text as a private-use marker until the page is sanitized, then as an empty slot that mounting fills.
+// A PDF, or the notice for a picture from a site not allowed yet, stands in the text as a private-use marker until
+// the page is sanitized, then as an empty slot that mounting fills.
 const PDF_MARK = '\uE002';
 function materializeImages(source: string, imageSources: ImageSources, pdfs: string[]): string {
-  return source.replace(IMAGE_PATTERN, (_match, alt: string, src: string) => {
+  return source.replace(imagePattern, (_match, alt: string, src: string) => {
     const rendered = imageSources[src] || PLACEHOLDER_IMAGE;
     if (rendered.startsWith(IMAGE_ERROR)) return `*⚠ ${alt || 'image'} · ${rendered.slice(IMAGE_ERROR.length)}*`;
-    if (isPdf(rendered)) {
+    if (isPdf(rendered) || rendered.startsWith(IMAGE_BLOCKED)) {
       pdfs.push(`<span class="fn-pdf-slot" data-source="${escapeHtml(src)}" data-name="${escapeHtml(alt || 'PDF')}"></span>`);
       return `${PDF_MARK}${pdfs.length - 1}${PDF_MARK}`;
     }
@@ -233,9 +252,39 @@ function renderMarkdown(source: string, imageSources: ImageSources = {}, referen
 // A list or table takes one direction for all its items, so they share one alignment, as Apple's guidelines ask.
 const TEXT_BLOCKS = 'p:not(li > p), h1, h2, h3, h4, h5, h6, ul, ol, blockquote, table';
 
+// The room a table cell's text asks for, in ems (see the styles): null for a word, a date or a price, which stays on one line.
+// A longer text may wrap down to a width that still lets six such columns fit on a desktop, or to its longest word if that is of usual
+// length. A full-width letter is one em.
+const CELL_WORD_EMS = 9;
+const CELL_EMS = { least: 6, most: 7, word: 8 };
+function cellEms(cell: Element) {
+  const walker = cell.ownerDocument.createTreeWalker(cell, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+  let line = 0; let longest = 0; let word = 0; let longestWord = 0;
+  while (walker.nextNode()) {
+    const { nodeValue } = walker.currentNode;
+    if (nodeValue === null) { if ((walker.currentNode as Element).matches('br, p, li')) line = word = 0; continue; }
+    for (const char of nodeValue.replace(/\s+/g, ' ')) {
+      const wide = char >= '\u2e80'; line += wide ? 1 : .55; word = wide || char === ' ' ? 0 : word + .6;
+      longest = Math.max(longest, line); longestWord = Math.max(longestWord, word);
+    }
+  }
+  if (longest <= CELL_WORD_EMS) return null;
+  const { least, most, word: longWord } = CELL_EMS;
+  return Math.ceil(Math.max(least, Math.min(longest / 6, most), Math.min(longestWord, longWord)));
+}
+
+// A picture shrinks to nothing in a narrow column, so its cell keeps room for it; an icon needs no more than its own width.
+function keepPictureRoom(cell: HTMLElement) {
+  cell.querySelectorAll<HTMLImageElement>('img:not([class])').forEach((picture) => picture.addEventListener('load', () => {
+    const widest = Math.max(picture.naturalWidth, parseFloat(cell.style.getPropertyValue('--fn-picture')) || 0);
+    cell.style.setProperty('--fn-picture', `${widest}px`);
+  }));
+}
+
 // Mounts sanitized Markdown without innerHTML, so the rendered fragment never runs inline handlers.
 export function renderMarkdownInto(element: HTMLElement, source: string, imageSources: ImageSources = {}, references: ReferenceLinks = {},
   text?: LinkText) {
+  element.classList.add('fn-rendered');
   const range = element.ownerDocument.createRange();
   range.selectNodeContents(element);
   element.replaceChildren(range.createContextualFragment(renderMarkdown(source, imageSources, references, text)));
@@ -251,8 +300,16 @@ export function renderMarkdownInto(element: HTMLElement, source: string, imageSo
     if (next instanceof HTMLBRElement) next.remove();
   });
   element.querySelectorAll<HTMLElement>('.fn-pdf-slot')
-    .forEach((slot) => slot.replaceWith(pdfView(imageSources[slot.dataset.source!], slot.dataset.name!)));
+    .forEach((slot) => { const src = slot.dataset.source!; const found = imageSources[src]; slot.replaceWith(isPdf(found)
+      ? pdfView(found, slot.dataset.name!) : blockedNotice(element.ownerDocument, found.slice(IMAGE_BLOCKED.length), src, true)); });
+  mountLinks(element, references);
+  // What an embedded note shows is written in that note, not in this one.
+  element.querySelectorAll('.fn-embed [data-unload]').forEach((button) => button.remove());
   mountTrekChips(element, references);
+  element.querySelectorAll<HTMLElement>('td, th').forEach((cell) => {
+    const ems = cellEms(cell); if (ems) cell.style.setProperty('--fn-cell', `${ems}em`);
+    keepPictureRoom(cell);
+  });
   // A folding callout opens and closes from its title, by pointer or keyboard.
   element.querySelectorAll<HTMLElement>('[data-fold] > [data-callout-title]').forEach((title) => {
     const callout = title.parentElement!;

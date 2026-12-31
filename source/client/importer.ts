@@ -4,7 +4,7 @@ import {
 } from '../shared/limits.json';
 import { REFERENCE_PATTERN, headingLabel } from './markdown';
 import { newId, type Property } from './properties';
-import { RequestError } from './api';
+import { RequestError, randomId } from './api';
 
 
 // Brings in an Obsidian vault or any Markdown: a folder, a ZIP or loose .md files. Folders become folders under a new one named
@@ -14,8 +14,7 @@ export type ImportEntry = { path: string; blob: Blob };
 // `folder` fails with a 409 RequestError when its parent already has a folder by that name.
 export type ImportApi = {
   folder: (name: string, parentId: string | null) => Promise<string>;
-  note: (fields: { title: string; folder_id: string; properties: Property[] }) => Promise<{ id: string; version: number }>;
-  write: (note: { id: string; version: number; title: string }, content: string) => Promise<void>;
+  note: (fields: { new_id: string; title: string; content: string; folder_id: string; properties: Property[] }) => Promise<unknown>;
   upload: (file: File) => Promise<string>;
   progress: (done: number, total: number) => void;
 };
@@ -31,6 +30,9 @@ const stem = (path: string) => base(path).replace(/\.[^.]+$/, '');
 const dir = (path: string) => path.split('/').slice(0, -1).join('/');
 // A link as the editor writes it, with the `!` that makes it an embed, if any.
 const LINK = new RegExp(`(!?)${REFERENCE_PATTERN.source}`, 'g');
+
+// A picture or PDF among the imported files, as ordinary Markdown shows it.
+const FILE_IMAGE = /!\[((?:(?!!\[)[^\]])*)\]\((?!https?:|data:|fieldnotes:)<?((?:(?!\]\()[^)>\s])+)>?\)/g;
 
 // The files to import, paths relative to what was chosen, and a name for the folder they go into.
 export async function entriesOf(files: File[]): Promise<{ name: string; entries: ImportEntry[] }> {
@@ -118,21 +120,15 @@ export async function importNotes(entries: ImportEntry[], name: string, parentId
     const created = await api.folder(base(path), parent); folders.set(path, created);
     return created;
   };
-  // First every note, empty, so links between them have ids to point at.
-  const created: { entry: ImportEntry; note: { id: string; version: number; title: string }; body: string }[] = [];
+  // Every note is named by its id first, so links between them have something to point at, then saved once with its text whole.
+  const imported: { entry: ImportEntry; id: string; title: string }[] = [];
   const byName = new Map<string, { id: string; title: string }>();
-  let done = 0; const total = notes.length * 2;
+  let created = 0;
   for (const entry of notes) {
-    const { fields, body } = frontMatter(await entry.blob.text());
-    const title = stem(entry.path).slice(0, maxTitleChars) || 'Untitled';
-    try {
-      const note = await api.note({ title, folder_id: await folderOf(dir(entry.path)), properties: propertiesFromFields(fields) });
-      const record = { id: note.id, title };
-      created.push({ entry, note: { ...note, title }, body });
-      byName.set(entry.path.replace(NOTE, '').toLowerCase(), record);
-      if (!byName.has(title.toLowerCase())) byName.set(title.toLowerCase(), record);
-    } catch { skipped.push(entry.path); }
-    api.progress(done += 1, total);
+    const record = { id: randomId(), title: stem(entry.path).slice(0, maxTitleChars) || 'Untitled' };
+    imported.push({ entry, ...record });
+    byName.set(entry.path.replace(NOTE, '').toLowerCase(), record);
+    if (!byName.has(record.title.toLowerCase())) byName.set(record.title.toLowerCase(), record);
   }
   const uploaded = new Map<string, Promise<string | null>>();
   const upload = (entry: ImportEntry) => {
@@ -148,9 +144,8 @@ export async function importNotes(entries: ImportEntry[], name: string, parentId
     return files.get(`${dir(from) ? `${dir(from)}/` : ''}${path}`.toLowerCase()) || files.get(path.toLowerCase())
       || files.get(base(path).toLowerCase());
   };
-  // Then their text, with links and files pointing at what was imported.
-  for (const { entry, note, body } of created) {
-    let content = body;
+  for (const [at, { entry, id, title }] of imported.entries()) {
+    const { fields, body } = frontMatter(await entry.blob.text()); let content = body;
     const replacements: [string, Promise<string>][] = [];
     content = content.replace(LINK, (match, bang: string, target: string, label?: string) => {
       const [notePath, heading = ''] = target.split('#');
@@ -167,7 +162,7 @@ export async function importNotes(entries: ImportEntry[], name: string, parentId
       const shown = label?.trim() || headingLabel(linked.title, heading.trim());
       return `${bang}[[${linked.id}${heading ? `#${heading.trim()}` : ''}|${shown}]]`;
     });
-    content = content.replace(/!\[([^\]]*)\]\((?!https?:|data:|fieldnotes:)<?([^)>\s]+)>?\)/g, (match, alt: string, target: string) => {
+    content = content.replace(FILE_IMAGE, (match, alt: string, target: string) => {
       const file = fileFor(target, entry.path);
       if (!file) return match;
       const key = `\uE003${replacements.length}\uE003`;
@@ -176,9 +171,12 @@ export async function importNotes(entries: ImportEntry[], name: string, parentId
     });
     // A function replacement, so a `$&` or `$1` in a file name stays as written.
     for (const [key, value] of replacements) { const text = await value; content = content.replace(key, () => text); }
-    if (content.length > maxContentChars) skipped.push(entry.path);
-    else if (content.trim()) { try { await api.write(note, content); } catch { skipped.push(entry.path); } }
-    api.progress(done += 1, total);
+    if (content.length > maxContentChars) { skipped.push(entry.path); content = ''; }
+    try {
+      await api.note({ new_id: id, title, content, folder_id: await folderOf(dir(entry.path)), properties: propertiesFromFields(fields) });
+      created += 1;
+    } catch { skipped.push(entry.path); }
+    api.progress(at + 1, imported.length);
   }
-  return { notes: created.length, skipped };
+  return { notes: created, skipped };
 }
